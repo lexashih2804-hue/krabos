@@ -1,6 +1,6 @@
-//! KrabOS 0.3 Aurora — Fluent glassmorphism desktop, floating centered dock,
-//! rounded overlapping windows (minimize/maximize/close/drag), Start Menu,
-//! live EN/RU Cyrillic UI, and 6 native apps over real Rust drivers.
+//! KrabOS 0.4 Aurora — Fluent glassmorphism desktop, right-click context menu,
+//! floating centered dock, 3x3 Start Menu, RU/EN Cyrillic typing, and 9 native apps:
+//! Files (ESP/DATA FAT32), Notepad, Devices, Monitor, Settings, Snake, Calc, Paint, KrabPlay (.KBG).
 
 use core::sync::atomic::Ordering;
 
@@ -9,6 +9,10 @@ use common::config::{AccentTheme, BufWriter, Language, OsConfig};
 use common::fat32::{DirEntry, Fat32Fs};
 use common::font::GLYPH_W;
 use common::gfx::{aurora_pixel, Canvas};
+use common::kbg::{
+    KbgGame, ARENA_H, ARENA_W, KIND_COIN, KIND_DECOR, KIND_GOAL, KIND_HAZARD, KIND_PLAYER,
+    KIND_SOLID, MAX_ENTITIES,
+};
 
 use crate::arch::{self, KeyEvent, TICKS};
 use crate::drivers::ahci::AhciDisk;
@@ -25,19 +29,30 @@ struct FbBuf([u32; MAX_BB_W * MAX_BB_H]);
 static mut BACKBUF: FbBuf = FbBuf([0; MAX_BB_W * MAX_BB_H]);
 static mut WALLBUF: FbBuf = FbBuf([0; MAX_BB_W * MAX_BB_H]);
 
-const NUM_APPS: usize = 6;
+const PAINT_W: usize = 152;
+const PAINT_H: usize = 96;
+static mut PAINT_BUF: [u32; PAINT_W * PAINT_H] = [0x090E1C; PAINT_W * PAINT_H];
+
+const NUM_APPS: usize = 9;
 const APP_FILES: usize = 0;
 const APP_NOTES: usize = 1;
 const APP_DEVICES: usize = 2;
 const APP_MONITOR: usize = 3;
 const APP_SETTINGS: usize = 4;
 const APP_SNAKE: usize = 5;
+const APP_CALC: usize = 6;
+const APP_PAINT: usize = 7;
+const APP_PLAY: usize = 8;
 
 const C_OK: u32 = 0x34D399;
 const C_ERR: u32 = 0xF87171;
 const C_WARN: u32 = 0xFBBF24;
 const C_TEXT: u32 = 0xF1F5F9;
 const C_MUTED: u32 = 0xCBD5E1;
+
+const PAINT_PALETTE: [u32; 8] = [
+    0xFFFFFF, 0xFF7B47, 0xFBBF24, 0x34D399, 0x38BDF8, 0x818CF8, 0xF472B6, 0x090E1C,
+];
 
 #[derive(Clone, Copy)]
 struct Window {
@@ -60,7 +75,9 @@ pub struct Desktop<'a> {
     cfg: OsConfig,
     pci_devs: &'a [PciDevice],
     ahci: Option<AhciDisk>,
-    fat32: Option<Fat32Fs>,
+    fat32_esp: Option<Fat32Fs>,
+    fat32_data: Option<Fat32Fs>,
+    active_part: u8, // 0=ESP, 1=DATA
     cpu_vendor: [u8; 12],
     cpu_brand: [u8; 48],
     cpu_brand_len: usize,
@@ -68,7 +85,11 @@ pub struct Desktop<'a> {
     z_order: [usize; NUM_APPS],
     dragging: Option<(usize, i32, i32)>,
     prev_left: bool,
+    prev_right: bool,
     start_open: bool,
+    ctx_open: bool,
+    ctx_x: i32,
+    ctx_y: i32,
     dirty: bool,
     last_sec: u64,
     last_blink: u64,
@@ -83,17 +104,15 @@ pub struct Desktop<'a> {
     dir_count: usize,
     files_status: &'static str,
 
-    // Notes
+    // Notepad
     note_name: [u8; 16],
     note_name_len: usize,
     note_dir_cluster: u32,
-    note_buf: [u8; 512],
+    note_buf: [u8; 768],
     note_len: usize,
     note_status: &'static str,
 
     settings_status: &'static str,
-
-    // Monitor sparkline
     activity: [u8; 32],
     activity_idx: usize,
 
@@ -106,6 +125,29 @@ pub struct Desktop<'a> {
     snake_alive: bool,
     snake_seed: u64,
     snake_tick: u64,
+
+    // Calculator
+    calc_acc: i64,
+    calc_cur: i64,
+    calc_op: u8, // 0=none, b'+', b'-', b'*', b'/'
+    calc_fresh: bool,
+
+    // Paint
+    paint_color_idx: usize,
+    paint_brush: usize,
+
+    // KrabPlay (.KBG Unity game runner)
+    kbg_game: KbgGame,
+    kbg_px: i32,
+    kbg_py: i32,
+    kbg_pw: i32,
+    kbg_ph: i32,
+    kbg_vy: i32,
+    kbg_grounded: bool,
+    kbg_collected: [bool; MAX_ENTITIES],
+    kbg_score: u32,
+    kbg_state: u8, // 0=playing, 1=won, 2=dead
+    kbg_tick: u64,
 }
 
 impl<'a> Desktop<'a> {
@@ -127,22 +169,32 @@ impl<'a> Desktop<'a> {
         let mut cpu_brand = [0u8; 48];
         let cpu_brand_len = arch::cpu_brand(&mut cpu_brand);
 
-        let fat32 = if let Some(ref mut d) = ahci {
-            Fat32Fs::mount(d).ok()
+        let (fat32_esp, fat32_data) = if let Some(ref mut d) = ahci {
+            (Fat32Fs::mount(d).ok(), Fat32Fs::mount_data(d).ok())
         } else {
-            None
+            (None, None)
         };
 
         let w = fb.width as i32;
-        let open_default = !cfg.minimal_preset;
+        let open_def = !cfg.minimal_preset;
         let wins = [
-            Window { open: open_default, minimized: false, maximized: false, x: (w - 426).max(120), y: 48, w: 392, h: 332, rx: 0, ry: 0, rw: 392, rh: 332 },
-            Window { open: false,        minimized: false, maximized: false, x: 240, y: 112, w: 484, h: 356, rx: 0, ry: 0, rw: 484, rh: 356 },
-            Window { open: open_default, minimized: false, maximized: false, x: 112, y: 48,  w: 468, h: 454, rx: 0, ry: 0, rw: 468, rh: 454 },
-            Window { open: false,        minimized: false, maximized: false, x: 290, y: 140, w: 456, h: 300, rx: 0, ry: 0, rw: 456, rh: 300 },
-            Window { open: false,        minimized: false, maximized: false, x: 230, y: 120, w: 466, h: 368, rx: 0, ry: 0, rw: 466, rh: 368 },
-            Window { open: false,        minimized: false, maximized: false, x: 310, y: 116, w: 372, h: 306, rx: 0, ry: 0, rw: 372, rh: 306 },
+            Window { open: open_def, minimized: false, maximized: false, x: (w - 434).max(120), y: 44,  w: 404, h: 350, rx: 0, ry: 0, rw: 404, rh: 350 }, // Files
+            Window { open: false,    minimized: false, maximized: false, x: 210, y: 86,  w: 500, h: 390, rx: 0, ry: 0, rw: 500, rh: 390 }, // Notes
+            Window { open: open_def, minimized: false, maximized: false, x: 108, y: 44,  w: 468, h: 454, rx: 0, ry: 0, rw: 468, rh: 454 }, // Devices
+            Window { open: false,    minimized: false, maximized: false, x: 270, y: 120, w: 456, h: 300, rx: 0, ry: 0, rw: 456, rh: 300 }, // Monitor
+            Window { open: false,    minimized: false, maximized: false, x: 220, y: 108, w: 466, h: 368, rx: 0, ry: 0, rw: 466, rh: 368 }, // Settings
+            Window { open: false,    minimized: false, maximized: false, x: 300, y: 112, w: 372, h: 306, rx: 0, ry: 0, rw: 372, rh: 306 }, // Snake
+            Window { open: false,    minimized: false, maximized: false, x: 340, y: 124, w: 268, h: 320, rx: 0, ry: 0, rw: 268, rh: 320 }, // Calc
+            Window { open: false,    minimized: false, maximized: false, x: 260, y: 104, w: 348, h: 304, rx: 0, ry: 0, rw: 348, rh: 304 }, // Paint
+            Window { open: false,    minimized: false, maximized: false, x: 250, y: 100, w: 424, h: 344, rx: 0, ry: 0, rw: 424, rh: 344 }, // KrabPlay
         ];
+
+        unsafe {
+            let p = core::ptr::addr_of_mut!(PAINT_BUF) as *mut u32;
+            for i in 0..(PAINT_W * PAINT_H) {
+                *p.add(i) = 0x090E1C;
+            }
+        }
 
         let mut d = Self {
             canvas,
@@ -150,15 +202,21 @@ impl<'a> Desktop<'a> {
             cfg,
             pci_devs,
             ahci,
-            fat32,
+            fat32_esp,
+            fat32_data,
+            active_part: 0,
             cpu_vendor,
             cpu_brand,
             cpu_brand_len,
             wins,
-            z_order: [APP_NOTES, APP_MONITOR, APP_SETTINGS, APP_SNAKE, APP_FILES, APP_DEVICES],
+            z_order: [APP_NOTES, APP_MONITOR, APP_SETTINGS, APP_SNAKE, APP_CALC, APP_PAINT, APP_PLAY, APP_FILES, APP_DEVICES],
             dragging: None,
             prev_left: false,
+            prev_right: false,
             start_open: false,
+            ctx_open: false,
+            ctx_x: 0,
+            ctx_y: 0,
             dirty: true,
             last_sec: u64::MAX,
             last_blink: 0,
@@ -173,37 +231,54 @@ impl<'a> Desktop<'a> {
             note_name: [0; 16],
             note_name_len: 0,
             note_dir_cluster: 2,
-            note_buf: [0; 512],
+            note_buf: [0; 768],
             note_len: 0,
-            note_status: "Ready",
+            note_status: "OK",
             settings_status: "",
             activity: [3; 32],
             activity_idx: 0,
             snake_body: [(0, 0); 128],
             snake_len: 4,
             snake_dir: (1, 0),
-            snake_food: (14, 7),
+            snake_food: (15, 7),
             snake_score: 0,
             snake_alive: true,
             snake_seed: arch::read_tsc() | 1,
             snake_tick: 0,
+            calc_acc: 0,
+            calc_cur: 0,
+            calc_op: 0,
+            calc_fresh: true,
+            paint_color_idx: 1,
+            paint_brush: 2,
+            kbg_game: KbgGame::demo_platformer(),
+            kbg_px: 22,
+            kbg_py: 194,
+            kbg_pw: 16,
+            kbg_ph: 18,
+            kbg_vy: 0,
+            kbg_grounded: false,
+            kbg_collected: [false; MAX_ENTITIES],
+            kbg_score: 0,
+            kbg_state: 0,
+            kbg_tick: 0,
         };
         d.rebuild_wallpaper();
+        d.reset_kbg();
         d.set_note_target(2, "NOTES.TXT");
         d.set_note_text(if d.cfg.lang == Language::Ru {
-            "Привет, KrabOS 0.3!\nНажми Сохранить для записи на диск через AHCI + FAT32."
+            "Привет, KrabOS 0.4!\nПечатай на RU/EN и жми Сохранить."
         } else {
-            "Welcome to KrabOS 0.3!\nClick Save to persist to disk via AHCI + FAT32."
+            "Welcome to KrabOS 0.4!\nType RU/EN and click Save."
         });
         d.reload_dir(2, "/");
         d.reset_snake();
-        if let (Some(fs), Some(ref mut disk)) = (d.fat32, &mut d.ahci) {
+        if let (Some(fs), Some(ref mut disk)) = (d.fat32_esp, &mut d.ahci) {
             if let Ok(Some(os_dir)) = fs.find_entry(disk, fs.root_cluster, "OS") {
                 d.note_dir_cluster = os_dir.first_cluster;
                 if let Ok(Some(notes)) = fs.find_entry(disk, os_dir.first_cluster, "NOTES.TXT") {
                     if let Ok(n) = fs.read_file(disk, &notes, &mut d.note_buf) {
                         d.note_len = n;
-                        d.note_status = "Loaded \\OS\\NOTES.TXT";
                     }
                 }
             }
@@ -212,7 +287,11 @@ impl<'a> Desktop<'a> {
     }
 
     pub fn has_ahci(&self) -> bool { self.ahci.is_some() }
-    pub fn has_fat32(&self) -> bool { self.fat32.is_some() }
+    pub fn has_fat32(&self) -> bool { self.fat32_esp.is_some() }
+
+    fn active_fs(&self) -> Option<Fat32Fs> {
+        if self.active_part == 1 { self.fat32_data } else { self.fat32_esp }
+    }
 
     fn t<'b>(&self, en: &'b str, ru: &'b str) -> &'b str {
         if self.cfg.lang == Language::Ru { ru } else { en }
@@ -220,35 +299,47 @@ impl<'a> Desktop<'a> {
 
     fn app_title(&self, id: usize) -> &'static str {
         match (self.cfg.lang, id) {
-            (Language::Ru, APP_FILES) => "Файлы (FAT32)",
-            (Language::Ru, APP_NOTES) => "Заметки",
+            (Language::Ru, APP_FILES) => "Файлы (GPT/FAT32)",
+            (Language::Ru, APP_NOTES) => "Блокнот (RU/EN)",
             (Language::Ru, APP_DEVICES) => "Устройства и драйверы",
             (Language::Ru, APP_MONITOR) => "Монитор системы",
             (Language::Ru, APP_SETTINGS) => "Настройки",
-            (Language::Ru, _) => "Змейка",
-            (Language::En, APP_FILES) => "Files (FAT32)",
-            (Language::En, APP_NOTES) => "Notes",
+            (Language::Ru, APP_SNAKE) => "Змейка",
+            (Language::Ru, APP_CALC) => "Калькулятор",
+            (Language::Ru, APP_PAINT) => "Рисовалка",
+            (Language::Ru, _) => "KrabPlay (.KBG)",
+            (Language::En, APP_FILES) => "Files (GPT/FAT32)",
+            (Language::En, APP_NOTES) => "Notepad (RU/EN)",
             (Language::En, APP_DEVICES) => "Devices & Drivers",
             (Language::En, APP_MONITOR) => "System Monitor",
             (Language::En, APP_SETTINGS) => "Settings",
-            (Language::En, _) => "Snake",
+            (Language::En, APP_SNAKE) => "Snake",
+            (Language::En, APP_CALC) => "Calculator",
+            (Language::En, APP_PAINT) => "Paint",
+            (Language::En, _) => "KrabPlay (.KBG)",
         }
     }
 
     fn app_short(&self, id: usize) -> &'static str {
         match (self.cfg.lang, id) {
             (Language::Ru, APP_FILES) => "Файлы",
-            (Language::Ru, APP_NOTES) => "Заметки",
+            (Language::Ru, APP_NOTES) => "Блокнот",
             (Language::Ru, APP_DEVICES) => "Драйверы",
             (Language::Ru, APP_MONITOR) => "Монитор",
             (Language::Ru, APP_SETTINGS) => "Настр.",
-            (Language::Ru, _) => "Змейка",
+            (Language::Ru, APP_SNAKE) => "Змейка",
+            (Language::Ru, APP_CALC) => "Кальк.",
+            (Language::Ru, APP_PAINT) => "Paint",
+            (Language::Ru, _) => "Игры",
             (Language::En, APP_FILES) => "Files",
             (Language::En, APP_NOTES) => "Notes",
             (Language::En, APP_DEVICES) => "Devices",
             (Language::En, APP_MONITOR) => "Monitor",
             (Language::En, APP_SETTINGS) => "Settings",
-            (Language::En, _) => "Snake",
+            (Language::En, APP_SNAKE) => "Snake",
+            (Language::En, APP_CALC) => "Calc",
+            (Language::En, APP_PAINT) => "Paint",
+            (Language::En, _) => "KrabPlay",
         }
     }
 
@@ -259,7 +350,10 @@ impl<'a> Desktop<'a> {
             APP_DEVICES => self.cfg.theme.rgb(),
             APP_MONITOR => 0x34D399,
             APP_SETTINGS => 0xC084FC,
-            _ => 0xFB7185,
+            APP_SNAKE => 0xFB7185,
+            APP_CALC => 0x60A5FA,
+            APP_PAINT => 0xF472B6,
+            _ => 0x2DD4BF,
         }
     }
 
@@ -295,8 +389,28 @@ impl<'a> Desktop<'a> {
         self.note_len = len;
     }
 
+    fn push_note_char(&mut self, ch: char) {
+        let mut tmp = [0u8; 4];
+        let enc = ch.encode_utf8(&mut tmp).as_bytes();
+        if self.note_len + enc.len() <= self.note_buf.len() {
+            self.note_buf[self.note_len..self.note_len + enc.len()].copy_from_slice(enc);
+            self.note_len += enc.len();
+            self.dirty = true;
+        }
+    }
+
+    fn pop_note_char(&mut self) {
+        while self.note_len > 0 {
+            self.note_len -= 1;
+            if (self.note_buf[self.note_len] & 0xC0) != 0x80 {
+                break;
+            }
+        }
+        self.dirty = true;
+    }
+
     fn reload_dir(&mut self, cluster: u32, label: &str) {
-        let Some(fs) = self.fat32 else { return };
+        let Some(fs) = self.active_fs() else { return };
         let Some(ref mut disk) = self.ahci else { return };
         let target_c = if cluster == 0 { fs.root_cluster } else { cluster };
         match fs.list_dir(disk, target_c, &mut self.dir_entries) {
@@ -309,6 +423,76 @@ impl<'a> Desktop<'a> {
                 self.files_status = if self.cfg.lang == Language::Ru { "Обновлено через AHCI" } else { "Refreshed via AHCI" };
             }
             Err(e) => self.files_status = e,
+        }
+    }
+
+    fn reset_kbg(&mut self) {
+        self.kbg_px = 22;
+        self.kbg_py = 180;
+        self.kbg_pw = 16;
+        self.kbg_ph = 18;
+        self.kbg_vy = 0;
+        self.kbg_grounded = false;
+        self.kbg_collected = [false; MAX_ENTITIES];
+        self.kbg_score = 0;
+        self.kbg_state = 0;
+        self.kbg_tick = TICKS.load(Ordering::Relaxed);
+        for i in 0..self.kbg_game.count {
+            let e = self.kbg_game.entities[i];
+            if e.kind == KIND_PLAYER {
+                self.kbg_px = e.x as i32;
+                self.kbg_py = e.y as i32;
+                self.kbg_pw = e.w.max(8) as i32;
+                self.kbg_ph = e.h.max(8) as i32;
+                break;
+            }
+        }
+    }
+
+    fn step_kbg(&mut self) {
+        if self.kbg_state != 0 {
+            return;
+        }
+        // Platformer gravity
+        if self.kbg_game.mode == 1 {
+            self.kbg_vy = (self.kbg_vy + 1).min(8);
+            self.kbg_py += self.kbg_vy;
+            self.kbg_grounded = false;
+            for i in 0..self.kbg_game.count {
+                let e = self.kbg_game.entities[i];
+                if e.kind != KIND_SOLID {
+                    continue;
+                }
+                if rects_overlap(self.kbg_px, self.kbg_py, self.kbg_pw, self.kbg_ph, e.x as i32, e.y as i32, e.w as i32, e.h as i32) {
+                    if self.kbg_vy >= 0 && self.kbg_py + self.kbg_ph - self.kbg_vy <= e.y as i32 + 4 {
+                        self.kbg_py = e.y as i32 - self.kbg_ph;
+                        self.kbg_vy = 0;
+                        self.kbg_grounded = true;
+                    }
+                }
+            }
+            if self.kbg_py > ARENA_H {
+                self.kbg_state = 2;
+            }
+        }
+        self.kbg_px = self.kbg_px.clamp(0, ARENA_W - self.kbg_pw);
+        self.kbg_py = self.kbg_py.clamp(0, ARENA_H - self.kbg_ph);
+
+        // Coins, hazards, goal
+        for i in 0..self.kbg_game.count {
+            let e = self.kbg_game.entities[i];
+            if !rects_overlap(self.kbg_px, self.kbg_py, self.kbg_pw, self.kbg_ph, e.x as i32, e.y as i32, e.w as i32, e.h as i32) {
+                continue;
+            }
+            match e.kind {
+                KIND_COIN if !self.kbg_collected[i] => {
+                    self.kbg_collected[i] = true;
+                    self.kbg_score += 100;
+                }
+                KIND_HAZARD => self.kbg_state = 2,
+                KIND_GOAL => self.kbg_state = 1,
+                _ => {}
+            }
         }
     }
 
@@ -325,6 +509,7 @@ impl<'a> Desktop<'a> {
             }
             self.z_order[NUM_APPS - 1] = id;
         }
+        self.ctx_open = false;
         self.dirty = true;
     }
 
@@ -333,20 +518,10 @@ impl<'a> Desktop<'a> {
         let h = self.canvas.height();
         let win = &mut self.wins[id];
         if win.maximized {
-            win.x = win.rx;
-            win.y = win.ry;
-            win.w = win.rw;
-            win.h = win.rh;
-            win.maximized = false;
+            win.x = win.rx; win.y = win.ry; win.w = win.rw; win.h = win.rh; win.maximized = false;
         } else {
-            win.rx = win.x;
-            win.ry = win.y;
-            win.rw = win.w;
-            win.rh = win.h;
-            win.x = 18;
-            win.y = 18;
-            win.w = w.saturating_sub(36);
-            win.h = h.saturating_sub(92);
+            win.rx = win.x; win.ry = win.y; win.rw = win.w; win.rh = win.h;
+            win.x = 18; win.y = 18; win.w = w.saturating_sub(36); win.h = h.saturating_sub(92);
             win.maximized = true;
         }
         self.dirty = true;
@@ -368,11 +543,9 @@ impl<'a> Desktop<'a> {
     fn dock_rect(&self) -> (usize, usize, usize, usize) {
         let w = self.canvas.width();
         let h = self.canvas.height();
-        let dw = 636usize.min(w.saturating_sub(24));
+        let dw = 738usize.min(w.saturating_sub(16));
         let dh = 52usize;
-        let dx = w.saturating_sub(dw) / 2;
-        let dy = h.saturating_sub(dh + 12);
-        (dx, dy, dw, dh)
+        (w.saturating_sub(dw) / 2, h.saturating_sub(dh + 12), dw, dh)
     }
 
     pub fn tick(&mut self) {
@@ -403,6 +576,13 @@ impl<'a> Desktop<'a> {
                 self.dirty = true;
             }
         }
+        if self.wins[APP_PLAY].open && !self.wins[APP_PLAY].minimized && self.top_window() == Some(APP_PLAY) {
+            if now.wrapping_sub(self.kbg_tick) >= 4 {
+                self.kbg_tick = now;
+                self.step_kbg();
+                self.dirty = true;
+            }
+        }
         if self.dirty {
             self.render();
             self.dirty = false;
@@ -412,19 +592,18 @@ impl<'a> Desktop<'a> {
     pub fn handle_key(&mut self, ev: KeyEvent) {
         if let KeyEvent::Esc = ev {
             self.start_open = false;
+            self.ctx_open = false;
             self.dirty = true;
             return;
         }
+        let top = self.top_window();
         if let KeyEvent::Char(c) = ev {
-            if self.top_window() == Some(APP_NOTES) {
-                if self.note_len < self.note_buf.len() - 1 && (0x20..=0x7E).contains(&c) {
-                    self.note_buf[self.note_len] = c;
-                    self.note_len += 1;
-                    self.dirty = true;
-                }
+            if top == Some(APP_NOTES) && (0x20..=0x7E).contains(&c) {
+                let ch = if self.cfg.lang == Language::Ru { map_ru(c) } else { c as char };
+                self.push_note_char(ch);
                 return;
             }
-            if self.top_window() == Some(APP_SNAKE) {
+            if top == Some(APP_SNAKE) {
                 match c {
                     b'w' | b'W' if self.snake_dir.1 == 0 => self.snake_dir = (0, -1),
                     b's' | b'S' if self.snake_dir.1 == 0 => self.snake_dir = (0, 1),
@@ -436,29 +615,45 @@ impl<'a> Desktop<'a> {
                 self.dirty = true;
                 return;
             }
-            if (b'1'..=b'6').contains(&c) {
+            if top == Some(APP_PLAY) {
+                match c {
+                    b'a' | b'A' => self.kbg_px -= 8,
+                    b'd' | b'D' => self.kbg_px += 8,
+                    b'w' | b'W' | b' ' => {
+                        if self.kbg_game.mode == 1 {
+                            if self.kbg_grounded { self.kbg_vy = -10; self.kbg_grounded = false; }
+                        } else {
+                            self.kbg_py -= 8;
+                        }
+                    }
+                    b's' | b'S' if self.kbg_game.mode == 0 => self.kbg_py += 8,
+                    b'r' | b'R' => self.reset_kbg(),
+                    _ => {}
+                }
+                self.dirty = true;
+                return;
+            }
+            if (b'1'..=b'9').contains(&c) {
                 self.focus_window((c - b'1') as usize);
             }
             return;
         }
         match ev {
-            KeyEvent::Backspace if self.top_window() == Some(APP_NOTES) => {
-                if self.note_len > 0 {
-                    self.note_len -= 1;
-                    self.dirty = true;
-                }
+            KeyEvent::Backspace if top == Some(APP_NOTES) => self.pop_note_char(),
+            KeyEvent::Enter if top == Some(APP_NOTES) => self.push_note_char('\n'),
+            KeyEvent::Up if top == Some(APP_SNAKE) && self.snake_dir.1 == 0 => self.snake_dir = (0, -1),
+            KeyEvent::Down if top == Some(APP_SNAKE) && self.snake_dir.1 == 0 => self.snake_dir = (0, 1),
+            KeyEvent::Left if top == Some(APP_SNAKE) && self.snake_dir.0 == 0 => self.snake_dir = (-1, 0),
+            KeyEvent::Right if top == Some(APP_SNAKE) && self.snake_dir.0 == 0 => self.snake_dir = (1, 0),
+            KeyEvent::Left if top == Some(APP_PLAY) => { self.kbg_px -= 8; self.dirty = true; }
+            KeyEvent::Right if top == Some(APP_PLAY) => { self.kbg_px += 8; self.dirty = true; }
+            KeyEvent::Up if top == Some(APP_PLAY) => {
+                if self.kbg_game.mode == 1 {
+                    if self.kbg_grounded { self.kbg_vy = -10; self.kbg_grounded = false; }
+                } else { self.kbg_py -= 8; }
+                self.dirty = true;
             }
-            KeyEvent::Enter if self.top_window() == Some(APP_NOTES) => {
-                if self.note_len < self.note_buf.len() - 1 {
-                    self.note_buf[self.note_len] = b'\n';
-                    self.note_len += 1;
-                    self.dirty = true;
-                }
-            }
-            KeyEvent::Up if self.top_window() == Some(APP_SNAKE) && self.snake_dir.1 == 0 => self.snake_dir = (0, -1),
-            KeyEvent::Down if self.top_window() == Some(APP_SNAKE) && self.snake_dir.1 == 0 => self.snake_dir = (0, 1),
-            KeyEvent::Left if self.top_window() == Some(APP_SNAKE) && self.snake_dir.0 == 0 => self.snake_dir = (-1, 0),
-            KeyEvent::Right if self.top_window() == Some(APP_SNAKE) && self.snake_dir.0 == 0 => self.snake_dir = (1, 0),
+            KeyEvent::Down if top == Some(APP_PLAY) && self.kbg_game.mode == 0 => { self.kbg_py += 8; self.dirty = true; }
             _ => {}
         }
     }
@@ -488,15 +683,41 @@ impl<'a> Desktop<'a> {
         }
     }
 
+    fn paint_at(&mut self, rx: i32, ry: i32) {
+        let cx = rx - 20;
+        let cy = ry - 48;
+        if cx < 0 || cy < 0 { return; }
+        let px = cx as usize / 2;
+        let py = cy as usize / 2;
+        let col = PAINT_PALETTE[self.paint_color_idx];
+        let b = self.paint_brush;
+        unsafe {
+            let buf = core::ptr::addr_of_mut!(PAINT_BUF) as *mut u32;
+            for dy in 0..b {
+                for dx in 0..b {
+                    let nx = px + dx;
+                    let ny = py + dy;
+                    if nx < PAINT_W && ny < PAINT_H {
+                        *buf.add(ny * PAINT_W + nx) = col;
+                    }
+                }
+            }
+        }
+        self.dirty = true;
+    }
+
     fn handle_mouse(&mut self) {
         let ms = mouse::state();
         let down = ms.left && !self.prev_left;
+        let rdown = ms.right && !self.prev_right;
         let up = !ms.left && self.prev_left;
         self.prev_left = ms.left;
+        self.prev_right = ms.right;
 
         if up {
             self.dragging = None;
         }
+        // Dragging window title bar
         if let Some((id, ox, oy)) = self.dragging {
             if ms.left && !self.wins[id].maximized {
                 let max_x = self.canvas.width() as i32 - 80;
@@ -507,26 +728,71 @@ impl<'a> Desktop<'a> {
             }
             return;
         }
+        // Continuous painting while holding LMB inside Paint canvas
+        if ms.left && !self.start_open && !self.ctx_open && self.top_window() == Some(APP_PAINT) {
+            let win = self.wins[APP_PAINT];
+            let rx = ms.x - win.x;
+            let ry = ms.y - (win.y + 34);
+            if rx >= 20 && rx < 20 + (PAINT_W * 2) as i32 && ry >= 48 && ry < 48 + (PAINT_H * 2) as i32 {
+                self.paint_at(rx, ry);
+            }
+        }
+
+        // Right-click (ПКМ) opens desktop context menu
+        if rdown {
+            let w = self.canvas.width() as i32;
+            let h = self.canvas.height() as i32;
+            self.ctx_x = ms.x.clamp(8, (w - 208).max(8));
+            self.ctx_y = ms.y.clamp(8, (h - 280).max(8));
+            self.ctx_open = true;
+            self.start_open = false;
+            self.dirty = true;
+            return;
+        }
+
         if !down {
             return;
         }
 
         let x = ms.x;
         let y = ms.y;
+
+        // 0. Context menu click
+        if self.ctx_open {
+            let mw = 200i32;
+            let mh = 8 * 26 + 16;
+            if x >= self.ctx_x && x < self.ctx_x + mw && y >= self.ctx_y && y < self.ctx_y + mh {
+                let idx = ((y - self.ctx_y - 8) / 26).clamp(0, 7) as usize;
+                self.ctx_open = false;
+                match idx {
+                    0 => { self.set_note_target(self.note_dir_cluster, "NEW.TXT"); self.set_note_text(""); self.focus_window(APP_NOTES); }
+                    1 => self.focus_window(APP_FILES),
+                    2 => self.focus_window(APP_CALC),
+                    3 => self.focus_window(APP_PAINT),
+                    4 => self.focus_window(APP_PLAY),
+                    5 => { self.cfg.theme = self.cfg.theme.next(); self.rebuild_wallpaper(); }
+                    6 => self.cfg.lang = self.cfg.lang.toggle(),
+                    _ => self.focus_window(APP_SETTINGS),
+                }
+                self.dirty = true;
+                return;
+            }
+            self.ctx_open = false;
+            self.dirty = true;
+        }
+
         let (dx, dy, dw, dh) = self.dock_rect();
 
         // 1. Floating Dock clicks
         if x >= dx as i32 && x <= (dx + dw) as i32 && y >= dy as i32 && y <= (dy + dh) as i32 {
-            // Start button
-            if x <= (dx + 58) as i32 {
+            if x <= (dx + 56) as i32 {
                 self.start_open = !self.start_open;
                 self.dirty = true;
                 return;
             }
-            // Pinned app icons (6 * 48px)
-            let mut ix = dx as i32 + 70;
+            let mut ix = dx as i32 + 64;
             for id in 0..NUM_APPS {
-                if x >= ix && x <= ix + 42 {
+                if x >= ix && x <= ix + 40 {
                     if self.top_window() == Some(id) {
                         self.wins[id].minimized = true;
                     } else {
@@ -536,10 +802,9 @@ impl<'a> Desktop<'a> {
                     self.dirty = true;
                     return;
                 }
-                ix += 48;
+                ix += 44;
             }
-            // Language pill toggle on dock tray
-            let lang_x = (dx + dw - 184) as i32;
+            let lang_x = (dx + dw - 182) as i32;
             if x >= lang_x && x <= lang_x + 38 {
                 self.cfg.lang = self.cfg.lang.toggle();
                 self.dirty = true;
@@ -550,25 +815,23 @@ impl<'a> Desktop<'a> {
             return;
         }
 
-        // 2. Centered Start Menu click
+        // 2. Start Menu (3x3 grid)
         if self.start_open {
             let mw = 420usize;
-            let mh = 290usize;
+            let mh = 368usize;
             let mx = self.canvas.width().saturating_sub(mw) / 2;
             let my = dy.saturating_sub(mh + 12);
             if x >= mx as i32 && x < (mx + mw) as i32 && y >= my as i32 && y < (my + mh) as i32 {
                 let rx = x - mx as i32;
                 let ry = y - my as i32;
-                // 3x2 app grid
-                if ry >= 58 && ry <= 222 {
+                if ry >= 58 && ry <= 300 {
                     let col = ((rx - 22) / 128).clamp(0, 2) as usize;
-                    let row = ((ry - 58) / 82).clamp(0, 1) as usize;
+                    let row = ((ry - 58) / 80).clamp(0, 2) as usize;
                     self.focus_window(row * 3 + col);
                     self.start_open = false;
                     return;
                 }
-                // Power buttons inside Start Menu footer
-                if ry >= 238 && ry <= 274 {
+                if ry >= 316 && ry <= 354 {
                     if rx >= 236 && rx <= 316 { arch::reboot(); }
                     if rx >= 324 && rx <= 400 { arch::halt_forever(); }
                 }
@@ -578,34 +841,18 @@ impl<'a> Desktop<'a> {
             self.dirty = true;
         }
 
-        // 3. Windows hit-test (front to back)
+        // 3. Windows hit-test
         for &id in self.z_order.iter().rev() {
             let win = self.wins[id];
-            if !win.open || win.minimized {
-                continue;
-            }
+            if !win.open || win.minimized { continue; }
             if x >= win.x && x < win.x + win.w as i32 && y >= win.y && y < win.y + win.h as i32 {
                 self.focus_window(id);
                 let right = win.x + win.w as i32;
-                // Window control dots (top-right: Close, Max, Min)
                 if y <= win.y + 30 {
-                    if x >= right - 30 {
-                        self.wins[id].open = false;
-                        self.dirty = true;
-                        return;
-                    }
-                    if x >= right - 54 {
-                        self.toggle_maximize(id);
-                        return;
-                    }
-                    if x >= right - 78 {
-                        self.wins[id].minimized = true;
-                        self.dirty = true;
-                        return;
-                    }
-                    if !self.wins[id].maximized {
-                        self.dragging = Some((id, x - win.x, y - win.y));
-                    }
+                    if x >= right - 30 { self.wins[id].open = false; self.dirty = true; return; }
+                    if x >= right - 54 { self.toggle_maximize(id); return; }
+                    if x >= right - 78 { self.wins[id].minimized = true; self.dirty = true; return; }
+                    if !self.wins[id].maximized { self.dragging = Some((id, x - win.x, y - win.y)); }
                     return;
                 }
                 self.handle_window_click(id, x - win.x, y - (win.y + 34));
@@ -615,9 +862,9 @@ impl<'a> Desktop<'a> {
 
         // 4. Desktop icons (left column)
         if x >= 16 && x <= 96 {
-            for id in 0..NUM_APPS {
-                let iy = 22 + id as i32 * 84;
-                if y >= iy && y <= iy + 70 {
+            for id in 0..NUM_APPS.min(7) {
+                let iy = 20 + id as i32 * 82;
+                if y >= iy && y <= iy + 68 {
                     self.focus_window(id);
                     return;
                 }
@@ -629,17 +876,17 @@ impl<'a> Desktop<'a> {
         match id {
             APP_FILES => {
                 if ry >= 8 && ry <= 34 {
-                    if rx >= 14 && rx <= 76 { self.reload_dir(2, "/"); return; }
-                    if rx >= 84 && rx <= 168 { self.reload_dir(self.cur_dir_cluster, "CUR"); return; }
-                    if rx >= 176 && rx <= 284 {
+                    if rx >= 12 && rx <= 64 { self.active_part = 0; self.reload_dir(2, "ESP:/"); return; }
+                    if rx >= 70 && rx <= 128 && self.fat32_data.is_some() { self.active_part = 1; self.reload_dir(2, "DATA:/"); return; }
+                    if rx >= 136 && rx <= 204 { self.reload_dir(self.cur_dir_cluster, "CUR"); return; }
+                    if rx >= 212 && rx <= 306 {
                         self.set_note_target(self.cur_dir_cluster, "NEW.TXT");
-                        self.set_note_text("New file created from Files.\n");
-                        self.note_status = "Editing NEW.TXT";
+                        self.set_note_text("");
                         self.focus_window(APP_NOTES);
                         return;
                     }
                 }
-                if ry >= 48 && self.fat32.is_some() {
+                if ry >= 48 && self.active_fs().is_some() {
                     let idx = ((ry - 48) / 24) as usize;
                     if idx < self.dir_count {
                         let e = self.dir_entries[idx];
@@ -649,11 +896,22 @@ impl<'a> Desktop<'a> {
                         let ns = core::str::from_utf8(&nbuf[..nl]).unwrap_or("/");
                         if e.is_dir {
                             self.reload_dir(e.first_cluster, ns);
-                        } else if let (Some(fs), Some(ref mut disk)) = (self.fat32, &mut self.ahci) {
+                        } else if ns.ends_with(".KBG") {
+                            let mut kbuf = [0u8; 1024];
+                            if let (Some(fs), Some(ref mut disk)) = (self.active_fs(), &mut self.ahci) {
+                                if let Ok(n) = fs.read_file(disk, &e, &mut kbuf) {
+                                    if let Ok(g) = KbgGame::parse(&kbuf[..n]) {
+                                        self.kbg_game = g;
+                                        self.reset_kbg();
+                                        self.focus_window(APP_PLAY);
+                                    }
+                                }
+                            }
+                        } else if let (Some(fs), Some(ref mut disk)) = (self.active_fs(), &mut self.ahci) {
                             if let Ok(n) = fs.read_file(disk, &e, &mut self.note_buf) {
                                 self.note_len = n;
                                 self.set_note_target(self.cur_dir_cluster, ns);
-                                self.note_status = "Opened from FAT32";
+                                self.note_status = "Opened";
                                 self.focus_window(APP_NOTES);
                             }
                         }
@@ -662,43 +920,70 @@ impl<'a> Desktop<'a> {
             }
             APP_NOTES => {
                 let w = self.wins[APP_NOTES].w as i32;
-                if ry >= 8 && ry <= 36 && rx >= w - 142 && rx <= w - 16 {
-                    self.save_note_to_disk();
+                if ry >= 8 && ry <= 36 {
+                    if rx >= w - 130 && rx <= w - 16 { self.save_note_to_disk(); return; }
+                    if rx >= w - 216 && rx <= w - 138 { self.note_len = 0; self.dirty = true; return; }
+                    if rx >= 14 && rx <= 96 { self.set_note_target(self.note_dir_cluster, "NOTES.TXT"); self.dirty = true; return; }
+                    if rx >= 102 && rx <= 176 { self.set_note_target(self.note_dir_cluster, "NEW.TXT"); self.dirty = true; return; }
                 }
             }
             APP_SETTINGS => {
-                // Language pills
                 if ry >= 34 && ry <= 68 {
                     if rx >= 20 && rx <= 140 { self.cfg.lang = Language::En; self.dirty = true; return; }
                     if rx >= 152 && rx <= 272 { self.cfg.lang = Language::Ru; self.dirty = true; return; }
                 }
-                // Theme cards
                 if ry >= 104 && ry <= 148 {
                     for (i, t) in AccentTheme::ALL.iter().enumerate() {
                         let sx = 20 + i as i32 * 106;
                         if rx >= sx && rx <= sx + 98 {
                             self.cfg.theme = *t;
                             self.rebuild_wallpaper();
-                            self.settings_status = if self.cfg.lang == Language::Ru { "Тема применена" } else { "Theme applied" };
                             self.dirty = true;
                             return;
                         }
                     }
                 }
-                // Save button
-                if ry >= 176 && ry <= 212 && rx >= 20 && rx <= 240 {
-                    self.save_config_to_disk();
-                    return;
-                }
-                // Power buttons
+                if ry >= 174 && ry <= 210 && rx >= 20 && rx <= 240 { self.save_config_to_disk(); return; }
                 if ry >= 262 && ry <= 298 {
                     if rx >= 20 && rx <= 190 { arch::reboot(); }
                     if rx >= 206 && rx <= 376 { arch::halt_forever(); }
                 }
             }
             APP_SNAKE => {
-                if ry >= 232 && ry <= 262 && rx >= 244 && rx <= 346 {
-                    self.reset_snake();
+                if ry >= 228 && ry <= 258 && rx >= 244 && rx <= 346 { self.reset_snake(); self.dirty = true; }
+            }
+            APP_CALC => {
+                if ry >= 68 && ry <= 264 && rx >= 18 && rx <= 246 {
+                    let col = ((rx - 18) / 57).clamp(0, 3) as usize;
+                    let row = ((ry - 68) / 49).clamp(0, 3) as usize;
+                    const KEYS: [&[u8; 4]; 4] = [b"789/", b"456*", b"123-", b"C0=+"];
+                    let k = KEYS[row][col];
+                    self.calc_press(k);
+                }
+            }
+            APP_PAINT => {
+                if ry >= 8 && ry <= 36 {
+                    for i in 0..PAINT_PALETTE.len() {
+                        let sx = 16 + i as i32 * 26;
+                        if rx >= sx && rx <= sx + 22 { self.paint_color_idx = i; self.dirty = true; return; }
+                    }
+                    if rx >= 230 && rx <= 262 { self.paint_brush = if self.paint_brush == 2 { 4 } else if self.paint_brush == 4 { 1 } else { 2 }; self.dirty = true; return; }
+                    if rx >= 268 && rx <= 332 {
+                        unsafe {
+                            let p = core::ptr::addr_of_mut!(PAINT_BUF) as *mut u32;
+                            for i in 0..(PAINT_W * PAINT_H) { *p.add(i) = 0x090E1C; }
+                        }
+                        self.dirty = true;
+                        return;
+                    }
+                }
+                if rx >= 20 && rx < 20 + (PAINT_W * 2) as i32 && ry >= 48 && ry < 48 + (PAINT_H * 2) as i32 {
+                    self.paint_at(rx, ry);
+                }
+            }
+            APP_PLAY => {
+                if ry >= 264 && ry <= 294 && rx >= 292 && rx <= 404 {
+                    self.reset_kbg();
                     self.dirty = true;
                 }
             }
@@ -706,8 +991,33 @@ impl<'a> Desktop<'a> {
         }
     }
 
+    fn calc_press(&mut self, k: u8) {
+        match k {
+            b'0'..=b'9' => {
+                let d = (k - b'0') as i64;
+                if self.calc_fresh { self.calc_cur = d; self.calc_fresh = false; }
+                else { self.calc_cur = self.calc_cur.saturating_mul(10).saturating_add(d); }
+            }
+            b'C' => { self.calc_acc = 0; self.calc_cur = 0; self.calc_op = 0; self.calc_fresh = true; }
+            b'+' | b'-' | b'*' | b'/' => { self.calc_eval(); self.calc_op = k; self.calc_acc = self.calc_cur; self.calc_fresh = true; }
+            b'=' => { self.calc_eval(); self.calc_op = 0; self.calc_fresh = true; }
+            _ => {}
+        }
+        self.dirty = true;
+    }
+
+    fn calc_eval(&mut self) {
+        self.calc_cur = match self.calc_op {
+            b'+' => self.calc_acc.saturating_add(self.calc_cur),
+            b'-' => self.calc_acc.saturating_sub(self.calc_cur),
+            b'*' => self.calc_acc.saturating_mul(self.calc_cur),
+            b'/' if self.calc_cur != 0 => self.calc_acc / self.calc_cur,
+            _ => self.calc_cur,
+        };
+    }
+
     fn save_note_to_disk(&mut self) {
-        let Some(fs) = self.fat32 else { self.note_status = "No FAT32 disk"; return; };
+        let Some(fs) = self.fat32_esp else { self.note_status = "No FAT32"; return; };
         let Some(ref mut disk) = self.ahci else { self.note_status = "No AHCI"; return; };
         let mut nbuf = [0u8; 16];
         let nl = self.note_name_len.min(16);
@@ -715,8 +1025,8 @@ impl<'a> Desktop<'a> {
         let name = core::str::from_utf8(&nbuf[..nl]).unwrap_or("NOTES.TXT");
         match fs.write_file(disk, self.note_dir_cluster, name, &self.note_buf[..self.note_len]) {
             Ok(()) => {
-                self.note_status = if self.cfg.lang == Language::Ru { "✓ Сохранено на диск (AHCI)!" } else { "✓ Saved to disk via AHCI!" };
-                if self.cur_dir_cluster == self.note_dir_cluster {
+                self.note_status = if self.cfg.lang == Language::Ru { "✓ Сохранено (AHCI)!" } else { "✓ Saved via AHCI!" };
+                if self.active_part == 0 && self.cur_dir_cluster == self.note_dir_cluster {
                     let _ = fs.list_dir(disk, self.cur_dir_cluster, &mut self.dir_entries).map(|n| self.dir_count = n);
                 }
             }
@@ -726,16 +1036,16 @@ impl<'a> Desktop<'a> {
     }
 
     fn save_config_to_disk(&mut self) {
-        let Some(fs) = self.fat32 else { self.settings_status = "No FAT32 disk"; return; };
+        let Some(fs) = self.fat32_esp else { self.settings_status = "No FAT32"; return; };
         let Some(ref mut disk) = self.ahci else { self.settings_status = "No AHCI"; return; };
         let mut buf = [0u8; 512];
         let len = self.cfg.serialize(&mut buf);
         match fs.find_entry(disk, fs.root_cluster, "OS") {
             Ok(Some(os_dir)) => match fs.write_file(disk, os_dir.first_cluster, "OS.CFG", &buf[..len]) {
-                Ok(()) => self.settings_status = if self.cfg.lang == Language::Ru { "✓ Сохранено в \\OS\\OS.CFG" } else { "✓ Saved \\OS\\OS.CFG" },
+                Ok(()) => self.settings_status = if self.cfg.lang == Language::Ru { "✓ Сохранено в OS.CFG" } else { "✓ Saved OS.CFG" },
                 Err(e) => self.settings_status = e,
             },
-            _ => self.settings_status = "\\OS folder missing",
+            _ => self.settings_status = "\\OS missing",
         }
         self.dirty = true;
     }
@@ -746,7 +1056,6 @@ impl<'a> Desktop<'a> {
         let accent = self.cfg.theme.rgb();
         let ms = mouse::state();
 
-        // Blit cached Aurora wallpaper
         if self.wall_cached {
             if let Some(bb) = self.canvas.backbuf {
                 let wp = unsafe { core::ptr::addr_of!(WALLBUF.0) as *const u32 };
@@ -756,18 +1065,16 @@ impl<'a> Desktop<'a> {
             }
         }
 
-        // Subtle brand emblem watermark (top-right)
         self.canvas.draw_crab_logo(w.saturating_sub(112), 26, 5, 0xFFFFFF);
-        self.canvas.draw_str(w.saturating_sub(124), 76, "KrabOS 0.3", 0xCBD5E1, None, 1, 1);
+        self.canvas.draw_str(w.saturating_sub(124), 76, "KrabOS 0.4", 0xCBD5E1, None, 1, 1);
 
-        // Desktop icons (left column) with hover pill
-        for id in 0..NUM_APPS {
-            let iy = 22 + id * 84;
-            let hover = ms.x >= 16 && ms.x <= 96 && ms.y >= iy as i32 && ms.y <= (iy + 70) as i32;
+        // Left column desktop icons (first 7; all 9 in Dock & Start Menu)
+        for id in 0..NUM_APPS.min(7) {
+            let iy = 20 + id * 82;
+            let hover = ms.x >= 16 && ms.x <= 96 && ms.y >= iy as i32 && ms.y <= (iy + 68) as i32;
             self.draw_desktop_icon(20, iy, id, hover);
         }
 
-        // Windows back-to-front
         let top = self.top_window();
         let order = self.z_order;
         for id in order {
@@ -776,98 +1083,92 @@ impl<'a> Desktop<'a> {
             }
         }
 
-        // Centered Start Menu popup
         let (dx, dy, dw, dh) = self.dock_rect();
         if self.start_open {
             self.draw_start_menu(dy, accent);
         }
 
-        // Floating Centered Frosted Glass Dock
-        self.canvas.draw_glass_panel(dx, dy, dw, dh, 18, 0x0B1224, 178, 0xFFFFFF, 58, true);
+        // Floating Centered Glass Dock
+        self.canvas.draw_glass_panel(dx, dy, dw, dh, 18, 0x0B1224, 180, 0xFFFFFF, 58, true);
+        self.canvas.fill_rounded_rect_alpha(dx + 8, dy + 8, 42, 36, 12, accent, if self.start_open { 220 } else { 42 });
+        self.canvas.draw_crab_logo(dx + 16, dy + 17, 2, if self.start_open { 0x090D16 } else { accent });
 
-        // Start button pill
-        let start_hover = ms.x >= dx as i32 && ms.x <= (dx + 58) as i32 && ms.y >= dy as i32 && ms.y <= (dy + dh) as i32;
-        self.canvas.fill_rounded_rect_alpha(
-            dx + 8,
-            dy + 8,
-            44,
-            36,
-            12,
-            if self.start_open { accent } else if start_hover { 0xFFFFFF } else { accent },
-            if self.start_open { 215 } else if start_hover { 48 } else { 36 },
-        );
-        self.canvas.draw_crab_logo(dx + 17, dy + 17, 2, if self.start_open { 0x090D16 } else { accent });
-
-        // App icon pills on dock
-        let mut ix = dx + 70;
+        let mut ix = dx + 64;
         for id in 0..NUM_APPS {
             let is_open = self.wins[id].open;
             let is_top = top == Some(id);
-            let hover = ms.x >= ix as i32 && ms.x <= (ix + 42) as i32 && ms.y >= dy as i32 && ms.y <= (dy + dh) as i32;
+            let hover = ms.x >= ix as i32 && ms.x <= (ix + 40) as i32 && ms.y >= dy as i32 && ms.y <= (dy + dh) as i32;
             if is_top || hover {
-                self.canvas.fill_rounded_rect_alpha(ix, dy + 7, 42, 36, 11, 0xFFFFFF, if is_top { 40 } else { 22 });
+                self.canvas.fill_rounded_rect_alpha(ix, dy + 7, 40, 36, 11, 0xFFFFFF, if is_top { 40 } else { 22 });
             }
-            self.draw_mini_icon(ix + 11, dy + 15, id, self.app_color(id));
+            self.draw_mini_icon(ix + 10, dy + 15, id, self.app_color(id));
             if is_open {
-                let ind_w = if is_top { 18 } else { 6 };
-                self.canvas.fill_rounded_rect(ix + (42 - ind_w) / 2, dy + dh - 7, ind_w, 3, 2, if is_top { accent } else { 0x94A3B8 });
+                let ind_w = if is_top { 16 } else { 6 };
+                self.canvas.fill_rounded_rect(ix + (40 - ind_w) / 2, dy + dh - 7, ind_w, 3, 2, if is_top { accent } else { 0x94A3B8 });
             }
-            ix += 48;
+            ix += 44;
         }
 
-        // Subtle divider before system tray
-        self.canvas.fill_rect_alpha(dx + dw - 216, dy + 12, 1, dh - 24, 0xFFFFFF, 40);
+        self.canvas.fill_rect_alpha(dx + dw - 214, dy + 12, 1, dh - 24, 0xFFFFFF, 40);
+        self.canvas.fill_circle(dx + dw - 198, dy + 20, 4, if self.fat32_esp.is_some() { C_OK } else { C_ERR });
+        self.canvas.fill_circle(dx + dw - 198, dy + 33, 4, if ms.present { accent } else { C_WARN });
 
-        // Status dots (disk + mouse)
-        self.canvas.fill_circle(dx + dw - 200, dy + 20, 4, if self.fat32.is_some() { C_OK } else { C_ERR });
-        self.canvas.fill_circle(dx + dw - 200, dy + 33, 4, if ms.present { accent } else { C_WARN });
-
-        // Language pill
-        let lang_x = dx + dw - 184;
+        let lang_x = dx + dw - 182;
         self.canvas.fill_rounded_rect_alpha(lang_x, dy + 14, 38, 24, 8, 0xFFFFFF, 26);
         self.canvas.draw_str_bold(lang_x + 11, dy + 22, if self.cfg.lang == Language::Ru { "RU" } else { "EN" }, 0xFFFFFF, 1, 1);
 
-        // Dual-line CMOS RTC clock + date
         let dt = rtc::read_datetime();
         let mut tbuf = [0u8; 16];
         let mut tw = BufWriter::new(&mut tbuf);
-        if dt.hour < 10 { tw.byte(b'0'); }
-        tw.u32(dt.hour as u32);
-        tw.byte(b':');
-        if dt.min < 10 { tw.byte(b'0'); }
-        tw.u32(dt.min as u32);
-        tw.byte(b':');
-        if dt.sec < 10 { tw.byte(b'0'); }
-        tw.u32(dt.sec as u32);
+        if dt.hour < 10 { tw.byte(b'0'); } tw.u32(dt.hour as u32); tw.byte(b':');
+        if dt.min < 10 { tw.byte(b'0'); } tw.u32(dt.min as u32); tw.byte(b':');
+        if dt.sec < 10 { tw.byte(b'0'); } tw.u32(dt.sec as u32);
         let time_s = core::str::from_utf8(&tw.buf[..tw.pos]).unwrap_or("00:00");
 
         let mut dbuf = [0u8; 16];
         let mut dwb = BufWriter::new(&mut dbuf);
-        if dt.day < 10 { dwb.byte(b'0'); }
-        dwb.u32(dt.day as u32);
-        dwb.byte(b'.');
-        if dt.month < 10 { dwb.byte(b'0'); }
-        dwb.u32(dt.month as u32);
-        dwb.byte(b'.');
+        if dt.day < 10 { dwb.byte(b'0'); } dwb.u32(dt.day as u32); dwb.byte(b'.');
+        if dt.month < 10 { dwb.byte(b'0'); } dwb.u32(dt.month as u32); dwb.byte(b'.');
         dwb.u32(dt.year as u32);
         let date_s = core::str::from_utf8(&dwb.buf[..dwb.pos]).unwrap_or("01.01.2026");
 
         self.canvas.draw_str_bold(dx + dw - 128, dy + 13, time_s, 0xFFFFFF, 1, 1);
         self.canvas.draw_str(dx + dw - 128, dy + 29, date_s, C_MUTED, None, 1, 1);
 
-        // Cursor on top
+        // Right-click desktop context menu
+        if self.ctx_open {
+            self.draw_context_menu(accent, ms.x, ms.y);
+        }
+
         self.canvas.draw_cursor(ms.x as usize, ms.y as usize, accent);
         self.canvas.present();
     }
 
+    fn draw_context_menu(&mut self, accent: u32, mx: i32, my: i32) {
+        let x = self.ctx_x as usize;
+        let y = self.ctx_y as usize;
+        let items: [&str; 8] = if self.cfg.lang == Language::Ru {
+            ["Новая заметка", "Открыть Файлы", "Калькулятор", "Рисовалка", "KrabPlay (.KBG)", "Сменить тему", "Язык: RU ↔ EN", "Настройки"]
+        } else {
+            ["New Note", "Open Files", "Calculator", "Paint", "KrabPlay (.KBG)", "Next Theme", "Language: EN ↔ RU", "Settings"]
+        };
+        self.canvas.draw_glass_panel(x, y, 200, 8 * 26 + 16, 12, 0x0B1224, 224, 0xFFFFFF, 64, true);
+        for (i, lbl) in items.iter().enumerate() {
+            let iy = y + 8 + i * 26;
+            if mx >= x as i32 && mx < (x + 200) as i32 && my >= iy as i32 && my < (iy + 24) as i32 {
+                self.canvas.fill_rounded_rect_alpha(x + 6, iy, 188, 24, 6, accent, 85);
+            }
+            self.canvas.draw_str(x + 16, iy + 8, lbl, 0xFFFFFF, None, 1, 1);
+        }
+    }
+
     fn draw_start_menu(&mut self, dock_y: usize, accent: u32) {
         let mw = 420usize;
-        let mh = 290usize;
+        let mh = 368usize;
         let mx = self.canvas.width().saturating_sub(mw) / 2;
         let my = dock_y.saturating_sub(mh + 12);
 
-        self.canvas.draw_glass_panel(mx, my, mw, mh, 18, 0x0B1224, 212, 0xFFFFFF, 64, true);
-
+        self.canvas.draw_glass_panel(mx, my, mw, mh, 18, 0x0B1224, 214, 0xFFFFFF, 64, true);
         let mut greet = [0u8; 64];
         let mut gw = BufWriter::new(&mut greet);
         gw.str(self.t("Hello, ", "Привет, "));
@@ -880,26 +1181,24 @@ impl<'a> Desktop<'a> {
             let col = id % 3;
             let row = id / 3;
             let tx = mx + 22 + col * 128;
-            let ty = my + 58 + row * 82;
+            let ty = my + 58 + row * 80;
             let c = self.app_color(id);
-            self.canvas.fill_rounded_rect_alpha(tx, ty, 118, 72, 12, 0xFFFFFF, 18);
-            self.canvas.stroke_rounded_rect_alpha(tx, ty, 118, 72, 12, 0xFFFFFF, 32);
-            self.canvas.fill_rounded_rect_alpha(tx + 41, ty + 10, 36, 32, 10, c, 55);
-            self.draw_mini_icon(tx + 49, ty + 17, id, c);
+            self.canvas.fill_rounded_rect_alpha(tx, ty, 118, 70, 12, 0xFFFFFF, 18);
+            self.canvas.stroke_rounded_rect_alpha(tx, ty, 118, 70, 12, 0xFFFFFF, 32);
+            self.canvas.fill_rounded_rect_alpha(tx + 41, ty + 9, 36, 32, 10, c, 55);
+            self.draw_mini_icon(tx + 49, ty + 16, id, c);
             let lbl = self.app_short(id);
             let lx = tx + 118usize.saturating_sub(Canvas::text_width(lbl, 1)) / 2;
-            self.canvas.draw_str(lx, ty + 52, lbl, C_TEXT, None, 1, 1);
+            self.canvas.draw_str(lx, ty + 50, lbl, C_TEXT, None, 1, 1);
         }
 
-        // Bottom profile & power strip
-        self.canvas.fill_rect_alpha(mx + 22, my + 230, mw - 44, 1, 0xFFFFFF, 32);
-        self.canvas.fill_circle(mx + 38, my + 258, 12, accent);
-        self.canvas.draw_str_bold(mx + 58, my + 254, self.cfg.username(), 0xFFFFFF, 1, 1);
-
-        self.canvas.fill_rounded_rect_alpha(mx + 236, my + 242, 80, 30, 10, C_WARN, 42);
-        self.canvas.draw_str(mx + 250, my + 253, self.t("Reboot", "Рестарт"), C_WARN, None, 1, 1);
-        self.canvas.fill_rounded_rect_alpha(mx + 324, my + 242, 76, 30, 10, C_ERR, 42);
-        self.canvas.draw_str(mx + 344, my + 253, self.t("Off", "Выкл"), C_ERR, None, 1, 1);
+        self.canvas.fill_rect_alpha(mx + 22, my + 308, mw - 44, 1, 0xFFFFFF, 32);
+        self.canvas.fill_circle(mx + 38, my + 336, 12, accent);
+        self.canvas.draw_str_bold(mx + 58, my + 332, self.cfg.username(), 0xFFFFFF, 1, 1);
+        self.canvas.fill_rounded_rect_alpha(mx + 236, my + 320, 80, 30, 10, C_WARN, 42);
+        self.canvas.draw_str(mx + 250, my + 331, self.t("Reboot", "Рестарт"), C_WARN, None, 1, 1);
+        self.canvas.fill_rounded_rect_alpha(mx + 324, my + 320, 76, 30, 10, C_ERR, 42);
+        self.canvas.draw_str(mx + 344, my + 331, self.t("Off", "Выкл"), C_ERR, None, 1, 1);
     }
 
     fn draw_mini_icon(&mut self, x: usize, y: usize, id: usize, color: u32) {
@@ -927,10 +1226,28 @@ impl<'a> Desktop<'a> {
                 self.canvas.fill_circle(x + 10, y + 9, 8, color);
                 self.canvas.fill_circle(x + 10, y + 9, 3, 0x0B1224);
             }
-            _ => {
+            APP_SNAKE => {
                 self.canvas.fill_rounded_rect(x, y + 10, 14, 5, 2, C_OK);
                 self.canvas.fill_rounded_rect(x + 10, y + 4, 5, 11, 2, C_OK);
                 self.canvas.fill_circle(x + 17, y + 5, 3, color);
+            }
+            APP_CALC => {
+                self.canvas.fill_rounded_rect(x + 2, y, 16, 18, 4, color);
+                self.canvas.fill_rect(x + 5, y + 3, 10, 4, 0x090D16);
+                self.canvas.fill_rect(x + 5, y + 10, 3, 3, 0xFFFFFF);
+                self.canvas.fill_rect(x + 11, y + 10, 3, 3, 0xFFFFFF);
+            }
+            APP_PAINT => {
+                self.canvas.fill_circle(x + 10, y + 9, 8, color);
+                self.canvas.fill_circle(x + 7, y + 7, 2, C_WARN);
+                self.canvas.fill_circle(x + 13, y + 8, 2, 0x38BDF8);
+                self.canvas.fill_circle(x + 10, y + 13, 2, C_OK);
+            }
+            _ => {
+                self.canvas.fill_rounded_rect(x, y + 4, 20, 12, 5, color);
+                self.canvas.fill_rect(x + 4, y + 9, 6, 2, 0x090D16);
+                self.canvas.fill_rect(x + 6, y + 7, 2, 6, 0x090D16);
+                self.canvas.fill_circle(x + 15, y + 10, 2, 0xFFFFFF);
             }
         }
     }
@@ -938,13 +1255,12 @@ impl<'a> Desktop<'a> {
     fn draw_desktop_icon(&mut self, x: usize, y: usize, id: usize, hover: bool) {
         let color = self.app_color(id);
         if hover {
-            self.canvas.fill_rounded_rect_alpha(x - 6, y - 4, 80, 74, 14, 0xFFFFFF, 28);
-            self.canvas.stroke_rounded_rect_alpha(x - 6, y - 4, 80, 74, 14, 0xFFFFFF, 55);
+            self.canvas.fill_rounded_rect_alpha(x - 6, y - 4, 80, 72, 14, 0xFFFFFF, 28);
+            self.canvas.stroke_rounded_rect_alpha(x - 6, y - 4, 80, 72, 14, 0xFFFFFF, 55);
         }
         self.canvas.fill_rounded_rect_alpha(x + 12, y, 44, 42, 13, 0x0B1224, 165);
         self.canvas.stroke_rounded_rect_alpha(x + 12, y, 44, 42, 13, color, 165);
         self.draw_mini_icon(x + 24, y + 12, id, color);
-
         let label = self.app_short(id);
         let lx = x + 68usize.saturating_sub(Canvas::text_width(label, 1)) / 2;
         self.canvas.draw_str(lx + 1, y + 51, label, 0x02040A, None, 1, 1);
@@ -955,24 +1271,16 @@ impl<'a> Desktop<'a> {
         let win = self.wins[id];
         let x = win.x.max(0) as usize;
         let y = win.y.max(0) as usize;
-        let rim = if focused { accent } else { 0xFFFFFF };
-        let rim_a = if focused { 175 } else { 42 };
-        let glass_a = if focused { 210 } else { 180 };
-
-        self.canvas.draw_glass_panel(x, y, win.w, win.h, 14, 0x0C1324, glass_a, rim, rim_a, true);
+        self.canvas.draw_glass_panel(x, y, win.w, win.h, 14, 0x0C1324, if focused { 212 } else { 182 }, if focused { accent } else { 0xFFFFFF }, if focused { 175 } else { 42 }, true);
         self.canvas.fill_rect_alpha(x + 14, y + 32, win.w.saturating_sub(28), 1, 0xFFFFFF, 26);
 
-        let title = self.app_title(id);
         self.draw_mini_icon(x + 14, y + 8, id, self.app_color(id));
-        self.canvas.draw_str_bold(x + 42, y + 13, title, if focused { 0xFFFFFF } else { C_MUTED }, 1, 1);
+        self.canvas.draw_str_bold(x + 42, y + 13, self.app_title(id), if focused { 0xFFFFFF } else { C_MUTED }, 1, 1);
 
-        // Circular Win11/macOS-style controls: Minimize, Maximize, Close
         self.canvas.fill_circle(x + win.w - 66, y + 16, 7, 0x475569);
         self.canvas.fill_rect(x + win.w - 70, y + 16, 8, 2, 0xFFFFFF);
-
         self.canvas.fill_circle(x + win.w - 42, y + 16, 7, 0xF59E0B);
         self.canvas.rect_outline(x + win.w - 46, y + 12, 8, 8, 1, 0x090D16);
-
         self.canvas.fill_circle(x + win.w - 18, y + 16, 7, 0xEF4444);
         self.canvas.draw_char(x + win.w - 22, y + 12, b'x', 0xFFFFFF, None, 1, 1);
 
@@ -986,23 +1294,31 @@ impl<'a> Desktop<'a> {
             APP_MONITOR => self.draw_app_monitor(cx, cy, cw, accent),
             APP_SETTINGS => self.draw_app_settings(cx, cy, cw, accent),
             APP_SNAKE => self.draw_app_snake(cx, cy, accent),
+            APP_CALC => self.draw_app_calc(cx, cy, accent),
+            APP_PAINT => self.draw_app_paint(cx, cy, accent),
+            APP_PLAY => self.draw_app_play(cx, cy, accent),
             _ => {}
         }
     }
 
     fn draw_app_files(&mut self, x: usize, y: usize, w: usize, accent: u32) {
-        self.canvas.fill_rounded_rect_alpha(x + 12, y + 8, 62, 26, 8, 0xFFFFFF, 22);
-        self.canvas.draw_str(x + 22, y + 17, self.t("Root", "Корень"), 0xFFFFFF, None, 1, 1);
-        self.canvas.fill_rounded_rect_alpha(x + 82, y + 8, 84, 26, 8, 0xFFFFFF, 22);
-        self.canvas.draw_str(x + 92, y + 17, self.t("Refresh", "Обнов."), 0xFFFFFF, None, 1, 1);
-        self.canvas.fill_rounded_rect_alpha(x + 174, y + 8, 108, 26, 8, accent, 180);
-        self.canvas.draw_str_bold(x + 186, y + 17, self.t("+ New Note", "+ Заметка"), 0x090D16, 1, 1);
+        let esp_sel = self.active_part == 0;
+        self.canvas.fill_rounded_rect_alpha(x + 12, y + 8, 52, 26, 8, if esp_sel { accent } else { 0xFFFFFF }, if esp_sel { 180 } else { 22 });
+        self.canvas.draw_str_bold(x + 24, y + 17, "ESP", if esp_sel { 0x090D16 } else { 0xFFFFFF }, 1, 1);
+        let data_ok = self.fat32_data.is_some();
+        self.canvas.fill_rounded_rect_alpha(x + 70, y + 8, 58, 26, 8, if !esp_sel { C_OK } else { 0xFFFFFF }, if data_ok { if !esp_sel { 180 } else { 22 } } else { 10 });
+        self.canvas.draw_str_bold(x + 82, y + 17, "DATA", if data_ok { if !esp_sel { 0x090D16 } else { 0xFFFFFF } } else { 0x64748B }, 1, 1);
+
+        self.canvas.fill_rounded_rect_alpha(x + 136, y + 8, 68, 26, 8, 0xFFFFFF, 22);
+        self.canvas.draw_str(x + 146, y + 17, self.t("Sync", "Обнов."), 0xFFFFFF, None, 1, 1);
+        self.canvas.fill_rounded_rect_alpha(x + 212, y + 8, 94, 26, 8, accent, 180);
+        self.canvas.draw_str_bold(x + 222, y + 17, self.t("+ Note", "+ Зам."), 0x090D16, 1, 1);
 
         let dir_lbl = core::str::from_utf8(&self.cur_dir_label[..self.cur_dir_label_len]).unwrap_or("/");
-        self.canvas.draw_str_bold(x + 292, y + 17, dir_lbl, C_WARN, 1, 1);
+        self.canvas.draw_str_bold(x + 314, y + 17, dir_lbl, C_WARN, 1, 1);
 
-        if self.fat32.is_none() {
-            self.canvas.draw_str(x + 16, y + 66, self.t("No GPT/FAT32 SATA disk mounted.", "Диск GPT/FAT32 не найден."), C_ERR, None, 1, 1);
+        if self.active_fs().is_none() {
+            self.canvas.draw_str(x + 16, y + 66, self.t("No FAT32 disk.", "Нет диска FAT32."), C_ERR, None, 1, 1);
             return;
         }
         let max_rows = 10.min(self.dir_count);
@@ -1013,59 +1329,165 @@ impl<'a> Desktop<'a> {
             if i % 2 == 0 {
                 self.canvas.fill_rounded_rect_alpha(x + 12, ry, w - 24, 22, 6, 0xFFFFFF, 12);
             }
+            let is_kbg = e.name_str().ends_with(".KBG");
             let mut rw = BufWriter::new(&mut rbuf);
-            rw.str(if e.is_dir { "▸ " } else { "• " });
+            rw.str(if e.is_dir { "▸ " } else if is_kbg { "* " } else { "• " });
             rw.str(e.name_str());
-            self.canvas.draw_str(
-                x + 20,
-                ry + 7,
-                core::str::from_utf8(&rw.buf[..rw.pos]).unwrap_or(""),
-                if e.is_dir { 0x38BDF8 } else { C_TEXT },
-                None,
-                1,
-                1,
-            );
+            self.canvas.draw_str(x + 20, ry + 7, core::str::from_utf8(&rw.buf[..rw.pos]).unwrap_or(""), if e.is_dir { 0x38BDF8 } else if is_kbg { 0x2DD4BF } else { C_TEXT }, None, 1, 1);
             if !e.is_dir {
                 let mut sb = [0u8; 16];
                 let mut sw = BufWriter::new(&mut sb);
-                sw.u32(e.size);
-                sw.str(" B");
+                sw.u32(e.size); sw.str(" B");
                 self.canvas.draw_str(x + w - 92, ry + 7, core::str::from_utf8(&sw.buf[..sw.pos]).unwrap_or(""), C_MUTED, None, 1, 1);
             }
         }
-        self.canvas.draw_str(x + 14, y + 276, self.files_status, C_OK, None, 1, 1);
+        self.canvas.draw_str(x + 14, y + 292, self.files_status, C_OK, None, 1, 1);
     }
 
     fn draw_app_notes(&mut self, x: usize, y: usize, w: usize, accent: u32) {
-        let name = core::str::from_utf8(&self.note_name[..self.note_name_len]).unwrap_or("NOTES.TXT");
-        self.canvas.draw_str_bold(x + 16, y + 17, name, C_WARN, 1, 1);
-        self.canvas.fill_rounded_rect_alpha(x + w - 138, y + 8, 122, 28, 9, accent, 210);
-        self.canvas.draw_str_bold(x + w - 122, y + 18, self.t("Save to Disk", "Сохранить"), 0x090D16, 1, 1);
-        self.canvas.fill_rounded_rect_alpha(x + 12, y + 44, w - 24, 240, 12, 0x050814, 175);
-        self.canvas.stroke_rounded_rect_alpha(x + 12, y + 44, w - 24, 240, 12, 0xFFFFFF, 32);
+        self.canvas.fill_rounded_rect_alpha(x + 14, y + 8, 82, 26, 8, 0xFFFFFF, 22);
+        self.canvas.draw_str(x + 20, y + 17, "NOTES.TXT", C_WARN, None, 1, 1);
+        self.canvas.fill_rounded_rect_alpha(x + 102, y + 8, 74, 26, 8, 0xFFFFFF, 22);
+        self.canvas.draw_str(x + 112, y + 17, "NEW.TXT", C_TEXT, None, 1, 1);
+        self.canvas.fill_rounded_rect_alpha(x + w - 216, y + 8, 78, 26, 8, C_ERR, 45);
+        self.canvas.draw_str(x + w - 204, y + 17, self.t("Clear", "Очист."), C_ERR, None, 1, 1);
+        self.canvas.fill_rounded_rect_alpha(x + w - 130, y + 8, 114, 26, 8, accent, 210);
+        self.canvas.draw_str_bold(x + w - 116, y + 17, self.t("Save", "Сохранить"), 0x090D16, 1, 1);
+
+        self.canvas.fill_rounded_rect_alpha(x + 12, y + 44, w - 24, 268, 12, 0x050814, 178);
+        self.canvas.stroke_rounded_rect_alpha(x + 12, y + 44, w - 24, 268, 12, 0xFFFFFF, 32);
 
         let text = core::str::from_utf8(&self.note_buf[..self.note_len]).unwrap_or("");
         let mut col = 0usize;
         let mut row = 0usize;
         let max_cols = ((w.saturating_sub(44)) / GLYPH_W).max(20);
-        let max_rows = 16usize;
+        let max_rows = 18usize;
+        let mut total_lines = 1usize;
+        let mut total_chars = 0usize;
         for ch in text.chars() {
-            if ch == '\n' { col = 0; row += 1; if row >= max_rows { break; } continue; }
-            if col >= max_cols { col = 0; row += 1; if row >= max_rows { break; } }
-            self.canvas.draw_char_utf8(x + 22 + col * GLYPH_W, y + 56 + row * 14, ch, C_TEXT, None, 1, 1);
+            total_chars += 1;
+            if ch == '\n' { total_lines += 1; col = 0; row += 1; continue; }
+            if col >= max_cols { col = 0; row += 1; }
+            if row < max_rows {
+                self.canvas.draw_char_utf8(x + 22 + col * GLYPH_W, y + 56 + row * 14, ch, C_TEXT, None, 1, 1);
+            }
             col += 1;
         }
         if self.cursor_on && row < max_rows {
             self.canvas.fill_rounded_rect(x + 22 + col * GLYPH_W, y + 55 + row * 14, 2, 11, 1, accent);
         }
-        self.canvas.draw_str(x + 14, y + 296, self.note_status, C_OK, None, 1, 1);
+
+        let name = core::str::from_utf8(&self.note_name[..self.note_name_len]).unwrap_or("NOTES.TXT");
+        let mut sb = [0u8; 64];
+        let mut sw = BufWriter::new(&mut sb);
+        sw.str(name); sw.str("  •  L:"); sw.u32(total_lines as u32); sw.str(" C:"); sw.u32(total_chars as u32);
+        sw.str("  •  "); sw.str(self.note_status);
+        self.canvas.draw_str(x + 14, y + 324, core::str::from_utf8(&sw.buf[..sw.pos]).unwrap_or(""), C_OK, None, 1, 1);
+    }
+
+    fn draw_app_calc(&mut self, x: usize, y: usize, accent: u32) {
+        self.canvas.fill_rounded_rect_alpha(x + 14, y + 10, 232, 46, 12, 0x050814, 195);
+        self.canvas.stroke_rounded_rect_alpha(x + 14, y + 10, 232, 46, 12, accent, 120);
+        let mut db = [0u8; 32];
+        let mut dw = BufWriter::new(&mut db);
+        if self.calc_cur < 0 { dw.byte(b'-'); dw.u64((-self.calc_cur) as u64); } else { dw.u64(self.calc_cur as u64); }
+        let ds = core::str::from_utf8(&dw.buf[..dw.pos]).unwrap_or("0");
+        let tx = x + 234usize.saturating_sub(Canvas::text_width(ds, 1));
+        self.canvas.draw_str_bold(tx, y + 26, ds, 0xFFFFFF, 1, 2);
+
+        const LABELS: [&[&str; 4]; 4] = [
+            &["7", "8", "9", "/"],
+            &["4", "5", "6", "*"],
+            &["1", "2", "3", "-"],
+            &["C", "0", "=", "+"],
+        ];
+        for r in 0..4 {
+            for c in 0..4 {
+                let bx = x + 14 + c * 57;
+                let by = y + 68 + r * 49;
+                let lbl = LABELS[r][c];
+                let is_eq = lbl == "=";
+                let is_op = matches!(lbl, "/" | "*" | "-" | "+");
+                let is_c = lbl == "C";
+                let bg = if is_eq { accent } else if is_c { C_ERR } else if is_op { 0x38BDF8 } else { 0xFFFFFF };
+                let a = if is_eq { 210 } else if is_c || is_op { 65 } else { 22 };
+                self.canvas.fill_rounded_rect_alpha(bx, by, 52, 42, 10, bg, a);
+                self.canvas.draw_str_bold(bx + 22, by + 17, lbl, if is_eq { 0x090D16 } else { 0xFFFFFF }, 1, 1);
+            }
+        }
+    }
+
+    fn draw_app_paint(&mut self, x: usize, y: usize, accent: u32) {
+        for (i, &c) in PAINT_PALETTE.iter().enumerate() {
+            let sx = x + 16 + i * 26;
+            self.canvas.fill_rounded_rect(sx, y + 10, 22, 22, 6, c);
+            if i == self.paint_color_idx {
+                self.canvas.stroke_rounded_rect_alpha(sx, y + 10, 22, 22, 6, accent, 255);
+            }
+        }
+        let mut bb = [0u8; 8];
+        let mut bw = BufWriter::new(&mut bb);
+        bw.u32(self.paint_brush as u32); bw.str("px");
+        self.canvas.fill_rounded_rect_alpha(x + 230, y + 8, 34, 26, 8, 0xFFFFFF, 28);
+        self.canvas.draw_str(x + 235, y + 17, core::str::from_utf8(&bw.buf[..bw.pos]).unwrap_or("2px"), 0xFFFFFF, None, 1, 1);
+        self.canvas.fill_rounded_rect_alpha(x + 268, y + 8, 62, 26, 8, C_ERR, 55);
+        self.canvas.draw_str(x + 279, y + 17, self.t("Clear", "Сброс"), C_ERR, None, 1, 1);
+
+        self.canvas.stroke_rounded_rect_alpha(x + 18, y + 46, PAINT_W * 2 + 4, PAINT_H * 2 + 4, 6, accent, 140);
+        unsafe {
+            let buf = core::ptr::addr_of!(PAINT_BUF) as *const u32;
+            for py in 0..PAINT_H {
+                for px in 0..PAINT_W {
+                    let col = *buf.add(py * PAINT_W + px);
+                    self.canvas.fill_rect(x + 20 + px * 2, y + 48 + py * 2, 2, 2, col);
+                }
+            }
+        }
+    }
+
+    fn draw_app_play(&mut self, x: usize, y: usize, accent: u32) {
+        let ox = x + 16;
+        let oy = y + 12;
+        self.canvas.fill_rounded_rect(ox, oy, ARENA_W as usize, ARENA_H as usize, 8, self.kbg_game.bg_rgb);
+        self.canvas.stroke_rounded_rect_alpha(ox, oy, ARENA_W as usize, ARENA_H as usize, 8, accent, 160);
+
+        for i in 0..self.kbg_game.count {
+            let e = self.kbg_game.entities[i];
+            match e.kind {
+                KIND_PLAYER => {}
+                KIND_COIN if self.kbg_collected[i] => {}
+                KIND_COIN => self.canvas.fill_circle(ox + e.x as usize + e.w as usize / 2, oy + e.y as usize + e.h as usize / 2, (e.w / 2).max(4) as usize, e.rgb),
+                KIND_SOLID | KIND_GOAL | KIND_HAZARD | KIND_DECOR => {
+                    self.canvas.fill_rounded_rect(ox + e.x as usize, oy + e.y as usize, e.w as usize, e.h as usize, 3, e.rgb);
+                }
+                _ => {}
+            }
+        }
+        // Player
+        self.canvas.fill_rounded_rect(ox + self.kbg_px.max(0) as usize, oy + self.kbg_py.max(0) as usize, self.kbg_pw as usize, self.kbg_ph as usize, 4, 0xFF7B47);
+        self.canvas.fill_rect(ox + self.kbg_px.max(0) as usize + 3, oy + self.kbg_py.max(0) as usize + 4, 3, 3, 0x090D16);
+        self.canvas.fill_rect(ox + self.kbg_px.max(0) as usize + 10, oy + self.kbg_py.max(0) as usize + 4, 3, 3, 0x090D16);
+
+        let mut sb = [0u8; 64];
+        let mut sw = BufWriter::new(&mut sb);
+        match self.kbg_state {
+            1 => sw.str(self.t("YOU WIN! Score: ", "ПОБЕДА! Счёт: ")),
+            2 => sw.str(self.t("GAME OVER! Score: ", "ПОРАЖЕНИЕ! Счёт: ")),
+            _ => sw.str(self.t("Score: ", "Счёт: ")),
+        }
+        sw.u32(self.kbg_score);
+        sw.str("  •  WASD/Space");
+        self.canvas.draw_str_bold(ox, y + 266, core::str::from_utf8(&sw.buf[..sw.pos]).unwrap_or(""), if self.kbg_state == 1 { C_OK } else if self.kbg_state == 2 { C_ERR } else { accent }, 1, 1);
+
+        self.canvas.draw_str(ox, y + 286, self.kbg_game.title_str(), C_MUTED, None, 1, 1);
+        self.canvas.fill_rounded_rect_alpha(x + 292, y + 264, 112, 28, 9, accent, 195);
+        self.canvas.draw_str_bold(x + 318, y + 274, self.t("Restart", "Заново"), 0x090D16, 1, 1);
     }
 
     fn draw_app_devices(&mut self, x: usize, y: usize, w: usize, accent: u32) {
         let ms = mouse::state();
         let mut buf = [0u8; 64];
         let mut ry = y + 12;
-
         self.canvas.draw_str_bold(x + 16, ry, self.t("ACTIVE DRIVERS", "АКТИВНЫЕ ДРАЙВЕРЫ"), accent, 1, 1);
         ry += 18;
         let rows: [(&str, bool); 4] = [
@@ -1080,14 +1502,8 @@ impl<'a> Desktop<'a> {
             self.canvas.draw_str(x + 56, ry + 2, lbl, C_TEXT, None, 1, 1);
             ry += 19;
         }
-
         let mut bw = BufWriter::new(&mut buf);
-        bw.str("  x=");
-        bw.u32(ms.x.max(0) as u32);
-        bw.str(" y=");
-        bw.u32(ms.y.max(0) as u32);
-        bw.str("  events=");
-        bw.u32(ms.irq_count);
+        bw.str("  x="); bw.u32(ms.x.max(0) as u32); bw.str(" y="); bw.u32(ms.y.max(0) as u32); bw.str("  ev="); bw.u32(ms.irq_count);
         self.canvas.draw_str(x + 52, ry - 2, core::str::from_utf8(&bw.buf[..bw.pos]).unwrap_or(""), C_MUTED, None, 1, 1);
         ry += 16;
 
@@ -1095,43 +1511,23 @@ impl<'a> Desktop<'a> {
             self.canvas.fill_rounded_rect_alpha(x + 14, ry - 2, 34, 15, 7, C_OK, 55);
             self.canvas.draw_str_bold(x + 22, ry + 2, "OK", C_OK, 1, 1);
             let mut ab = BufWriter::new(&mut buf);
-            ab.str("AHCI p");
-            ab.u32(a.port as u32);
-            ab.str(": ");
-            ab.u64((a.total_sectors * 512) / (1024 * 1024));
-            ab.str(" MiB  R:");
-            ab.u32(a.reads);
-            ab.str(" W:");
-            ab.u32(a.writes);
+            ab.str("AHCI p"); ab.u32(a.port as u32); ab.str(": "); ab.u64((a.total_sectors * 512) / (1024 * 1024));
+            ab.str(" MiB  R:"); ab.u32(a.reads); ab.str(" W:"); ab.u32(a.writes);
             self.canvas.draw_str(x + 56, ry + 2, core::str::from_utf8(&ab.buf[..ab.pos]).unwrap_or(""), C_TEXT, None, 1, 1);
             ry += 16;
             self.canvas.draw_str(x + 56, ry, a.model_str(), C_MUTED, None, 1, 1);
-        } else {
-            self.canvas.draw_str(x + 16, ry, self.t("AHCI SATA not found", "AHCI SATA не найден"), C_ERR, None, 1, 1);
         }
         ry += 20;
 
         self.canvas.fill_rect_alpha(x + 14, ry - 4, w - 28, 1, 0xFFFFFF, 28);
         let mut hdr = BufWriter::new(&mut buf);
-        hdr.str("PCI BUS (");
-        hdr.u32(self.pci_devs.len() as u32);
-        hdr.str(")");
+        hdr.str("PCI BUS ("); hdr.u32(self.pci_devs.len() as u32); hdr.str(")");
         self.canvas.draw_str_bold(x + 16, ry + 2, core::str::from_utf8(&hdr.buf[..hdr.pos]).unwrap_or(""), accent, 1, 1);
         ry += 18;
-
         for d in &self.pci_devs[..self.pci_devs.len().min(16)] {
             let mut lw = BufWriter::new(&mut buf);
-            lw.hex64(d.bus as u64, 2);
-            lw.byte(b':');
-            lw.hex64(d.dev as u64, 2);
-            lw.byte(b'.');
-            lw.u32(d.func as u32);
-            lw.str("  ");
-            lw.hex64(d.vendor_id as u64, 4);
-            lw.byte(b':');
-            lw.hex64(d.device_id as u64, 4);
-            lw.str("  ");
-            lw.str(d.class_name());
+            lw.hex64(d.bus as u64, 2); lw.byte(b':'); lw.hex64(d.dev as u64, 2); lw.byte(b'.'); lw.u32(d.func as u32);
+            lw.str("  "); lw.hex64(d.vendor_id as u64, 4); lw.byte(b':'); lw.hex64(d.device_id as u64, 4); lw.str("  "); lw.str(d.class_name());
             self.canvas.draw_str(x + 16, ry, core::str::from_utf8(&lw.buf[..lw.pos]).unwrap_or(""), C_TEXT, None, 1, 1);
             ry += 14;
         }
@@ -1143,33 +1539,21 @@ impl<'a> Desktop<'a> {
         let brand = core::str::from_utf8(&self.cpu_brand[..self.cpu_brand_len]).unwrap_or("x86_64");
         self.canvas.draw_str_bold(x + 16, y + 14, brand, 0xFFFFFF, 1, 1);
         let mut bw = BufWriter::new(&mut buf);
-        bw.str(vendor);
-        bw.str("  •  ");
-        bw.str(self.cfg.username());
-        bw.str("@");
-        bw.str(self.cfg.hostname());
+        bw.str(vendor); bw.str("  •  "); bw.str(self.cfg.username()); bw.str("@"); bw.str(self.cfg.hostname());
         self.canvas.draw_str(x + 16, y + 32, core::str::from_utf8(&bw.buf[..bw.pos]).unwrap_or(""), C_MUTED, None, 1, 1);
 
         let total_mb = (self.info.total_ram_bytes / (1024 * 1024)).max(1);
-        let used_mb = 9u64; // kernel + backbuffer + wallpaper cache
+        let used_mb = 9u64;
         let pct = ((used_mb * 100) / total_mb).clamp(1, 100) as usize;
         let mut mbw = BufWriter::new(&mut buf);
-        mbw.str(self.t("RAM footprint: ~", "Память ОЗУ: ~"));
-        mbw.u64(used_mb);
-        mbw.str(" / ");
-        mbw.u64(total_mb);
-        mbw.str(" MiB");
+        mbw.str(self.t("RAM footprint: ~", "Память ОЗУ: ~")); mbw.u64(used_mb); mbw.str(" / "); mbw.u64(total_mb); mbw.str(" MiB");
         self.canvas.draw_str(x + 16, y + 60, core::str::from_utf8(&mbw.buf[..mbw.pos]).unwrap_or(""), C_TEXT, None, 1, 1);
         self.canvas.draw_progress(x + 16, y + 78, w - 32, 16, pct, accent);
 
         let ticks = TICKS.load(Ordering::Relaxed);
         let mut uw = BufWriter::new(&mut buf);
-        uw.u32(self.info.fb.width);
-        uw.str("x");
-        uw.u32(self.info.fb.height);
-        uw.str(self.t("  •  Uptime: ", "  •  Аптайм: "));
-        uw.u64(ticks / 100);
-        uw.str("s");
+        uw.u32(self.info.fb.width); uw.str("x"); uw.u32(self.info.fb.height);
+        uw.str(self.t("  •  Uptime: ", "  •  Аптайм: ")); uw.u64(ticks / 100); uw.str("s");
         self.canvas.draw_str(x + 16, y + 108, core::str::from_utf8(&uw.buf[..uw.pos]).unwrap_or(""), C_OK, None, 1, 1);
 
         self.canvas.fill_rounded_rect_alpha(x + 16, y + 136, w - 32, 108, 12, 0x050814, 165);
@@ -1205,14 +1589,8 @@ impl<'a> Desktop<'a> {
 
         let mut pbuf = [0u8; 64];
         let mut pw = BufWriter::new(&mut pbuf);
-        pw.str("GPT ESP: ");
-        pw.u32(self.cfg.esp_mb);
-        pw.str(" MiB");
-        if self.cfg.data_part_mb > 0 {
-            pw.str("  •  DATA: ");
-            pw.u32(self.cfg.data_part_mb);
-            pw.str(" MiB");
-        }
+        pw.str("GPT ESP: "); pw.u32(self.cfg.esp_mb); pw.str(" MiB");
+        if self.cfg.data_part_mb > 0 { pw.str("  •  DATA: "); pw.u32(self.cfg.data_part_mb); pw.str(" MiB"); }
         self.canvas.draw_str(x + 20, y + 238, core::str::from_utf8(&pw.buf[..pw.pos]).unwrap_or(""), C_MUTED, None, 1, 1);
 
         self.canvas.fill_rounded_rect_alpha(x + 20, y + 262, 170, 34, 10, C_WARN, 45);
@@ -1239,5 +1617,23 @@ impl<'a> Desktop<'a> {
         self.canvas.draw_str_bold(ox, y + 236, core::str::from_utf8(&sw.buf[..sw.pos]).unwrap_or(""), accent, 1, 1);
         self.canvas.fill_rounded_rect_alpha(x + 244, y + 228, 102, 28, 9, accent, 180);
         self.canvas.draw_str_bold(x + 266, y + 238, self.t("Restart", "Заново"), 0x090D16, 1, 1);
+    }
+}
+
+#[inline]
+fn rects_overlap(ax: i32, ay: i32, aw: i32, ah: i32, bx: i32, by: i32, bw: i32, bh: i32) -> bool {
+    ax < bx + bw && ax + aw > bx && ay < by + bh && ay + ah > by
+}
+
+/// Basic US QWERTY -> Russian ЙЦУКЕН mapping when typing in Notepad in RU mode.
+fn map_ru(c: u8) -> char {
+    match c.to_ascii_lowercase() {
+        b'q' => 'й', b'w' => 'ц', b'e' => 'у', b'r' => 'к', b't' => 'е', b'y' => 'н', b'u' => 'г',
+        b'i' => 'ш', b'o' => 'щ', b'p' => 'з', b'[' => 'х', b']' => 'ъ',
+        b'a' => 'ф', b's' => 'ы', b'd' => 'в', b'f' => 'а', b'g' => 'п', b'h' => 'р', b'j' => 'о',
+        b'k' => 'л', b'l' => 'д', b';' => 'ж', b'\'' => 'э',
+        b'z' => 'я', b'x' => 'ч', b'c' => 'с', b'v' => 'м', b'b' => 'и', b'n' => 'т', b'm' => 'ь',
+        b',' => 'б', b'.' => 'ю',
+        _ => c as char,
     }
 }

@@ -44,7 +44,7 @@ pub extern "sysv64" fn _start(boot_info: *const BootInfo) -> ! {
 extern "sysv64" fn kernel_main(boot_info_ptr: *const BootInfo) -> ! {
     arch::cli();
     common::uefi::serial_init();
-    serial_write_str("\n[KERNEL] KrabOS 0.3 Aurora GUI Desktop Kernel entered!\n");
+    serial_write_str("\n[KERNEL] KrabOS 0.4 Aurora GUI Desktop Kernel entered!\n");
 
     if boot_info_ptr.is_null() {
         serial_write_str("[KERNEL] FATAL: BootInfo pointer is null!\n");
@@ -159,7 +159,7 @@ extern "sysv64" fn kernel_main(boot_info_ptr: *const BootInfo) -> ! {
     // Drain any leftover key/mouse bytes from UEFI before enabling IRQs (edge-triggered i8042!)
     mouse::drain_i8042();
     arch::sti();
-    serial_write_str("[KERNEL] KrabOS 0.3 Aurora Desktop GUI ready!\n");
+    serial_write_str("[KERNEL] KrabOS 0.4 Aurora Desktop GUI ready!\n");
 
     loop {
         arch::cli();

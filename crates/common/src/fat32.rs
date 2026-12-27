@@ -2,7 +2,7 @@
 //! Supports mounting the ESP partition, listing directories, reading files,
 //! and creating/overwriting files (with dual FAT mirror updates & FSInfo sync).
 
-use crate::disk::{BlockDevice, ESP_TYPE_GUID, SECTOR_SIZE};
+use crate::disk::{BlockDevice, BASIC_DATA_TYPE_GUID, ESP_TYPE_GUID, SECTOR_SIZE};
 
 #[derive(Clone, Copy)]
 pub struct DirEntry {
@@ -45,6 +45,14 @@ pub struct Fat32Fs {
 
 impl Fat32Fs {
     pub fn mount(dev: &mut impl BlockDevice) -> Result<Self, &'static str> {
+        Self::mount_by_guid(dev, &ESP_TYPE_GUID)
+    }
+
+    pub fn mount_data(dev: &mut impl BlockDevice) -> Result<Self, &'static str> {
+        Self::mount_by_guid(dev, &BASIC_DATA_TYPE_GUID)
+    }
+
+    pub fn mount_by_guid(dev: &mut impl BlockDevice, target_guid: &[u8; 16]) -> Result<Self, &'static str> {
         let mut sec = [0u8; SECTOR_SIZE];
         dev.read_sector(1, &mut sec)?;
         if &sec[0..8] != b"EFI PART" {
@@ -62,12 +70,12 @@ impl Fat32Fs {
             let s = part_lba + (idx / entries_per_sec) as u64;
             let off = (idx % entries_per_sec) * part_size;
             dev.read_sector(s, &mut sec)?;
-            if sec[off..off + 16] == ESP_TYPE_GUID {
+            if &sec[off..off + 16] == target_guid {
                 esp_start = Some(u64_le(&sec, off + 32));
                 break;
             }
         }
-        let esp_start_lba = esp_start.ok_or("No EFI System Partition in GPT")?;
+        let esp_start_lba = esp_start.ok_or("Partition GUID not found in GPT")?;
 
         dev.read_sector(esp_start_lba, &mut sec)?;
         if sec[510] != 0x55 || sec[511] != 0xAA {

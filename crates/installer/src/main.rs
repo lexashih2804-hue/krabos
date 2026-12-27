@@ -7,6 +7,7 @@ use core::panic::PanicInfo;
 use common::config::{AccentTheme, BufWriter, Language, OsConfig};
 use common::disk::{install_krabos, BlockDevice, InstallPayload, InstallPlan, InstallStats, SECTOR_SIZE};
 use common::gfx::{aurora_pixel, Canvas};
+use common::vmmouse;
 use common::uefi::{
     init_gop, serial_init, serial_write_str, BlockIoProtocol, BootServices, Handle, InputKey,
     SystemTable, BLOCK_IO_PROTOCOL_GUID, BY_PROTOCOL, EFI_SUCCESS, RESET_COLD, RESET_SHUTDOWN,
@@ -197,6 +198,10 @@ struct Wizard {
     full_verify: bool,
     done_btn: usize,
     error_msg: &'static str,
+    mouse_ok: bool,
+    mouse_x: i32,
+    mouse_y: i32,
+    prev_left: bool,
 }
 
 impl Wizard {
@@ -293,8 +298,8 @@ impl Wizard {
         let (px, py, cw) = self.draw_shell(
             canvas,
             0,
-            self.t("KrabOS 0.3 Setup", "Установка KrabOS 0.3"),
-            self.t("Language, timezone and edition", "Язык системы, часовой пояс и режим"),
+            self.t("KrabOS 0.4 Setup", "Установка KrabOS 0.4"),
+            self.t("Language, timezone & mouse-ready wizard", "Язык, пояс и управление мышью"),
         );
 
         let mut tz_buf = [0u8; 24];
@@ -331,12 +336,19 @@ impl Wizard {
         canvas.draw_str(
             px + 36,
             py + 494,
-            self.t("↑/↓ select  •  ←/→ change  •  Enter next", "↑/↓ выбор  •  ←/→ изменить  •  Enter далее"),
+            if self.mouse_ok {
+                self.t("Mouse active! Click or use ↑/↓/←/→/Enter", "Мышь работает! Кликай или ↑/↓/←/→/Enter")
+            } else {
+                self.t("↑/↓ select  •  ←/→ change  •  Enter next", "↑/↓ выбор  •  ←/→ изменить  •  Enter далее")
+            },
             0x94A3B8,
             None,
             1,
             1,
         );
+        if self.mouse_ok {
+            canvas.draw_cursor(self.mouse_x.max(0) as usize, self.mouse_y.max(0) as usize, self.cfg.theme.rgb());
+        }
         canvas.present();
     }
 
@@ -391,6 +403,9 @@ impl Wizard {
 
         self.draw_button(canvas, px + 36, py + 480, 160, self.t("←  Back", "←  Назад"), false, false);
         self.draw_button(canvas, px + cw - 236, py + 480, 200, self.t("Next  →", "Далее  →"), true, self.field == 4);
+        if self.mouse_ok {
+            canvas.draw_cursor(self.mouse_x.max(0) as usize, self.mouse_y.max(0) as usize, self.cfg.theme.rgb());
+        }
         canvas.present();
     }
 
@@ -495,6 +510,9 @@ impl Wizard {
 
         self.draw_button(canvas, px + 36, py + 480, 160, self.t("←  Back", "←  Назад"), false, false);
         self.draw_button(canvas, px + cw - 236, py + 480, 200, self.t("Review  →", "Обзор  →"), true, self.field == 5);
+        if self.mouse_ok {
+            canvas.draw_cursor(self.mouse_x.max(0) as usize, self.mouse_y.max(0) as usize, self.cfg.theme.rgb());
+        }
         canvas.present();
     }
 
@@ -571,7 +589,10 @@ impl Wizard {
         );
 
         self.draw_button(canvas, px + 36, py + 480, 160, self.t("←  Back", "←  Назад"), false, false);
-        self.draw_button(canvas, px + cw - 276, py + 480, 240, self.t("Install KrabOS 0.3", "Установить KrabOS 0.3"), true, true);
+        self.draw_button(canvas, px + cw - 276, py + 480, 240, self.t("Install KrabOS 0.4", "Установить KrabOS 0.4"), true, true);
+        if self.mouse_ok {
+            canvas.draw_cursor(self.mouse_x.max(0) as usize, self.mouse_y.max(0) as usize, self.cfg.theme.rgb());
+        }
         canvas.present();
     }
 
@@ -631,6 +652,9 @@ impl Wizard {
 
         self.draw_button(canvas, px + 36, py + 410, 340, self.t("Restart VM", "Перезагрузить ВМ"), self.done_btn == 0, self.done_btn == 0);
         self.draw_button(canvas, px + cw - 376, py + 410, 340, self.t("Power Off", "Выключить питание"), self.done_btn == 1, self.done_btn == 1);
+        if self.mouse_ok {
+            canvas.draw_cursor(self.mouse_x.max(0) as usize, self.mouse_y.max(0) as usize, self.cfg.theme.rgb());
+        }
         canvas.present();
     }
 
@@ -693,6 +717,13 @@ pub extern "efiapi" fn efi_main(_image_handle: Handle, system_table: *mut System
         serial_write_str(core::str::from_utf8(&sw.buf[..sw.pos]).unwrap_or(""));
     }
 
+    let mouse_ok = unsafe { vmmouse::init() };
+    serial_write_str(if mouse_ok {
+        "[INSTALLER] Mouse: VMware vmmouse active!\n"
+    } else {
+        "[INSTALLER] Mouse: keyboard-only fallback\n"
+    });
+
     let mut wiz = Wizard {
         step: Step::Region,
         field: 0,
@@ -704,6 +735,10 @@ pub extern "efiapi" fn efi_main(_image_handle: Handle, system_table: *mut System
         full_verify: true,
         done_btn: 0,
         error_msg: "",
+        mouse_ok,
+        mouse_x: (fb.width / 2) as i32,
+        mouse_y: (fb.height / 2) as i32,
+        prev_left: false,
     };
     if num_disks > 0 {
         let max_d = wiz.max_data_mb(active_disks[0].size_mb);
@@ -725,13 +760,214 @@ pub extern "efiapi" fn efi_main(_image_handle: Handle, system_table: *mut System
     wiz.redraw(&mut canvas, active_disks, &stats);
     serial_write_str("[INSTALLER] 5-step Aurora wizard UI ready\n");
 
+    let run_install = |wiz: &mut Wizard, canvas: &mut Canvas, stats: &mut InstallStats| {
+        let target = active_disks[wiz.disk_idx];
+        wiz.cfg.installed_disk_mb = target.size_mb;
+        let active_data = if wiz.split_mode && wiz.max_data_mb(target.size_mb) >= 44 {
+            wiz.data_mb
+        } else {
+            0
+        };
+        let mut uefi_disk = UefiDisk {
+            bio: target.bio,
+            media_id: target.media_id,
+            total_sectors: target.total_sectors,
+            scratch: AlignedSector([0; SECTOR_SIZE]),
+        };
+        let payload = InstallPayload {
+            bootloader_efi: BOOTLOADER_EFI,
+            kernel_bin: KERNEL_BIN,
+            config: &wiz.cfg,
+            readme: README_TXT,
+            plan: InstallPlan {
+                esp_mb: wiz.esp_mb,
+                data_mb: active_data,
+                full_verify: wiz.full_verify,
+            },
+        };
+        serial_write_str("[INSTALLER] Starting multi-partition GPT/FAT32 install...\n");
+        let res = install_krabos(&mut uefi_disk, &payload, |pct, msg| {
+            let (px, py, cw) = wiz.draw_shell(
+                canvas,
+                4,
+                wiz.t("Installing KrabOS 0.4...", "Установка KrabOS 0.4..."),
+                wiz.t("Do not power off your VM", "Не выключай виртуальную машину"),
+            );
+            canvas.draw_glass_panel(px + 44, py + 150, cw - 88, 170, 16, 0x050814, 150, 0xFFFFFF, 30, false);
+            canvas.draw_str_bold(px + 72, py + 184, msg, 0xFFFFFF, 1, 1);
+            canvas.draw_progress(px + 72, py + 224, cw - 144, 22, pct, wiz.cfg.theme.rgb());
+            let mut pbuf = [0u8; 16];
+            let mut pw = BufWriter::new(&mut pbuf);
+            pw.u32(pct as u32);
+            pw.byte(b'%');
+            canvas.draw_str_bold(px + 72, py + 266, core::str::from_utf8(&pw.buf[..pw.pos]).unwrap_or(""), wiz.cfg.theme.rgb(), 1, 2);
+            canvas.present();
+        });
+        match res {
+            Ok(s) => {
+                *stats = s;
+                serial_write_str("[INSTALLER] Install complete and verified!\n");
+                wiz.step = Step::Done;
+            }
+            Err(e) => {
+                serial_write_str("[INSTALLER] FAILED: ");
+                serial_write_str(e);
+                serial_write_str("\n");
+                wiz.error_msg = e;
+                wiz.step = Step::Error;
+            }
+        }
+    };
+
     loop {
+        let mut need_redraw = false;
+
+        // Poll VMware vmmouse for click/move control right inside the UEFI Installer
+        if wiz.mouse_ok {
+            let mx = canvas.width() as i32 - 1;
+            let my = canvas.height() as i32 - 1;
+            let mut clicked = false;
+            for _ in 0..8 {
+                match unsafe { vmmouse::poll(mx, my) } {
+                    Ok(Some(ev)) => {
+                        if ev.x != wiz.mouse_x || ev.y != wiz.mouse_y {
+                            wiz.mouse_x = ev.x;
+                            wiz.mouse_y = ev.y;
+                            need_redraw = true;
+                        }
+                        if ev.left && !wiz.prev_left {
+                            clicked = true;
+                        }
+                        wiz.prev_left = ev.left;
+                    }
+                    Ok(None) => break,
+                    Err(()) => {
+                        wiz.mouse_ok = false;
+                        break;
+                    }
+                }
+            }
+            if clicked {
+                let cw = 820i32;
+                let ch = 560i32;
+                let px = (canvas.width() as i32 - cw) / 2;
+                let py = (canvas.height() as i32 - ch) / 2;
+                let rx = wiz.mouse_x - px;
+                let ry = wiz.mouse_y - py;
+                need_redraw = true;
+
+                // Top step pills click jump
+                if ry >= 32 && ry <= 58 && !matches!(wiz.step, Step::Done | Step::Error) {
+                    let s0 = cw - 392;
+                    if rx >= s0 && rx < s0 + 88 { wiz.step = Step::Region; wiz.field = 0; }
+                    else if rx >= s0 + 94 && rx < s0 + 182 { wiz.step = Step::Account; wiz.field = 0; }
+                    else if rx >= s0 + 188 && rx < s0 + 276 { wiz.step = Step::Disks; wiz.field = 0; }
+                    else if rx >= s0 + 282 && rx < s0 + 370 && !active_disks.is_empty() { wiz.step = Step::Review; }
+                } else {
+                    match wiz.step {
+                        Step::Region => {
+                            if ry >= 114 && ry <= 160 {
+                                wiz.field = 0;
+                                wiz.cfg.lang = wiz.cfg.lang.toggle();
+                                wiz.cfg.tz_offset_hours = if wiz.cfg.lang == Language::Ru { 3 } else { 0 };
+                            } else if ry >= 174 && ry <= 220 {
+                                wiz.field = 1;
+                                if rx < cw / 2 { wiz.cfg.tz_offset_hours = (wiz.cfg.tz_offset_hours - 1).max(-12); }
+                                else { wiz.cfg.tz_offset_hours = (wiz.cfg.tz_offset_hours + 1).min(14); }
+                            } else if ry >= 234 && ry <= 280 {
+                                wiz.field = 2;
+                                wiz.cfg.minimal_preset = !wiz.cfg.minimal_preset;
+                            } else if ry >= 480 && ry <= 520 && rx >= cw - 236 && rx <= cw - 36 {
+                                wiz.step = Step::Account; wiz.field = 4;
+                            }
+                        }
+                        Step::Account => {
+                            if ry >= 114 && ry <= 160 { wiz.field = 0; }
+                            else if ry >= 174 && ry <= 220 { wiz.field = 1; }
+                            else if ry >= 234 && ry <= 280 {
+                                wiz.field = 2;
+                                wiz.cfg.theme = wiz.cfg.theme.next();
+                                cache_wallpaper(&canvas, wiz.cfg.theme);
+                            } else if ry >= 294 && ry <= 340 {
+                                wiz.field = 3;
+                                if rx < cw / 2 { wiz.cfg.boot_timeout_secs = wiz.cfg.boot_timeout_secs.saturating_sub(1).max(1); }
+                                else { wiz.cfg.boot_timeout_secs = (wiz.cfg.boot_timeout_secs + 1).min(30); }
+                            } else if ry >= 390 && ry <= 432 {
+                                for (i, t) in AccentTheme::ALL.iter().enumerate() {
+                                    let sx = 36 + i as i32 * 190;
+                                    if rx >= sx && rx <= sx + 178 {
+                                        wiz.cfg.theme = *t;
+                                        cache_wallpaper(&canvas, wiz.cfg.theme);
+                                        break;
+                                    }
+                                }
+                            } else if ry >= 480 && ry <= 520 {
+                                if rx >= 36 && rx <= 196 { wiz.step = Step::Region; wiz.field = 0; }
+                                else if rx >= cw - 236 && rx <= cw - 36 { wiz.step = Step::Disks; wiz.field = 5; }
+                            }
+                        }
+                        Step::Disks if !active_disks.is_empty() => {
+                            let disk_mb = active_disks[wiz.disk_idx].size_mb;
+                            if ry >= 100 && ry <= 146 {
+                                wiz.field = 0;
+                                wiz.disk_idx = (wiz.disk_idx + 1) % num_disks;
+                            } else if ry >= 154 && ry <= 200 {
+                                wiz.field = 1;
+                                wiz.split_mode = !wiz.split_mode;
+                            } else if ry >= 208 && ry <= 254 {
+                                wiz.field = 2;
+                                if rx < cw / 2 { wiz.esp_mb = wiz.esp_mb.saturating_sub(16).max(48); }
+                                else { wiz.esp_mb = (wiz.esp_mb + 16).min(128).min(disk_mb.saturating_sub(4)); }
+                            } else if ry >= 262 && ry <= 308 && wiz.split_mode {
+                                wiz.field = 3;
+                                let md = wiz.max_data_mb(disk_mb);
+                                if rx < cw / 2 { wiz.data_mb = wiz.data_mb.saturating_sub(16).max(48); }
+                                else if md >= 48 { wiz.data_mb = (wiz.data_mb + 16).min(md); }
+                            } else if ry >= 316 && ry <= 362 {
+                                wiz.field = 4;
+                                wiz.full_verify = !wiz.full_verify;
+                            } else if ry >= 480 && ry <= 520 {
+                                if rx >= 36 && rx <= 196 { wiz.step = Step::Account; wiz.field = 4; }
+                                else if rx >= cw - 236 && rx <= cw - 36 {
+                                    let md = wiz.max_data_mb(active_disks[wiz.disk_idx].size_mb);
+                                    if wiz.data_mb > md { wiz.data_mb = md; }
+                                    wiz.step = Step::Review;
+                                }
+                            }
+                        }
+                        Step::Review => {
+                            if ry >= 480 && ry <= 520 {
+                                if rx >= 36 && rx <= 196 { wiz.step = Step::Disks; wiz.field = 5; }
+                                else if rx >= cw - 276 && rx <= cw - 36 {
+                                    run_install(&mut wiz, &mut canvas, &mut stats);
+                                }
+                            }
+                        }
+                        Step::Done => {
+                            if ry >= 410 && ry <= 450 {
+                                if rx >= 36 && rx <= 376 {
+                                    (rt.reset_system)(RESET_COLD, EFI_SUCCESS, 0, core::ptr::null());
+                                } else if rx >= cw - 376 && rx <= cw - 36 {
+                                    (rt.reset_system)(RESET_SHUTDOWN, EFI_SUCCESS, 0, core::ptr::null());
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+
         let mut key = InputKey { scan_code: 0, unicode_char: 0 };
         let con_in = unsafe { &mut *st.con_in };
         if (con_in.read_key_stroke)(con_in, &mut key) != EFI_SUCCESS {
-            let _ = (bs.stall)(25_000);
+            if need_redraw {
+                wiz.redraw(&mut canvas, active_disks, &stats);
+            }
+            let _ = (bs.stall)(16_000);
             continue;
         }
+        need_redraw = true;
 
         match wiz.step {
             Step::Region => match (key.scan_code, key.unicode_char) {
@@ -843,64 +1079,7 @@ pub extern "efiapi" fn efi_main(_image_handle: Handle, system_table: *mut System
             }
             Step::Review => match (key.scan_code, key.unicode_char) {
                 (SCAN_ESC, _) => { wiz.step = Step::Disks; wiz.field = 5; }
-                (_, 0x0D) | (_, 0x0A) => {
-                    let target = active_disks[wiz.disk_idx];
-                    wiz.cfg.installed_disk_mb = target.size_mb;
-                    let active_data = if wiz.split_mode && wiz.max_data_mb(target.size_mb) >= 44 {
-                        wiz.data_mb
-                    } else {
-                        0
-                    };
-                    let mut uefi_disk = UefiDisk {
-                        bio: target.bio,
-                        media_id: target.media_id,
-                        total_sectors: target.total_sectors,
-                        scratch: AlignedSector([0; SECTOR_SIZE]),
-                    };
-                    let payload = InstallPayload {
-                        bootloader_efi: BOOTLOADER_EFI,
-                        kernel_bin: KERNEL_BIN,
-                        config: &wiz.cfg,
-                        readme: README_TXT,
-                        plan: InstallPlan {
-                            esp_mb: wiz.esp_mb,
-                            data_mb: active_data,
-                            full_verify: wiz.full_verify,
-                        },
-                    };
-                    serial_write_str("[INSTALLER] Starting multi-partition GPT/FAT32 install...\n");
-                    let res = install_krabos(&mut uefi_disk, &payload, |pct, msg| {
-                        let (px, py, cw) = wiz.draw_shell(
-                            &mut canvas,
-                            4,
-                            wiz.t("Installing KrabOS 0.3...", "Установка KrabOS 0.3..."),
-                            wiz.t("Do not power off your VM", "Не выключай виртуальную машину"),
-                        );
-                        canvas.draw_glass_panel(px + 44, py + 150, cw - 88, 170, 16, 0x050814, 150, 0xFFFFFF, 30, false);
-                        canvas.draw_str_bold(px + 72, py + 184, msg, 0xFFFFFF, 1, 1);
-                        canvas.draw_progress(px + 72, py + 224, cw - 144, 22, pct, wiz.cfg.theme.rgb());
-                        let mut pbuf = [0u8; 16];
-                        let mut pw = BufWriter::new(&mut pbuf);
-                        pw.u32(pct as u32);
-                        pw.byte(b'%');
-                        canvas.draw_str_bold(px + 72, py + 266, core::str::from_utf8(&pw.buf[..pw.pos]).unwrap_or(""), wiz.cfg.theme.rgb(), 1, 2);
-                        canvas.present();
-                    });
-                    match res {
-                        Ok(s) => {
-                            stats = s;
-                            serial_write_str("[INSTALLER] Install complete and verified!\n");
-                            wiz.step = Step::Done;
-                        }
-                        Err(e) => {
-                            serial_write_str("[INSTALLER] FAILED: ");
-                            serial_write_str(e);
-                            serial_write_str("\n");
-                            wiz.error_msg = e;
-                            wiz.step = Step::Error;
-                        }
-                    }
-                }
+                (_, 0x0D) | (_, 0x0A) => run_install(&mut wiz, &mut canvas, &mut stats),
                 _ => {}
             },
             Step::Done => match (key.scan_code, key.unicode_char) {
@@ -920,7 +1099,9 @@ pub extern "efiapi" fn efi_main(_image_handle: Handle, system_table: *mut System
                 _ => {}
             },
         }
-        wiz.redraw(&mut canvas, active_disks, &stats);
+        if need_redraw {
+            wiz.redraw(&mut canvas, active_disks, &stats);
+        }
     }
 }
 

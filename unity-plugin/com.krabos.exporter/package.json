@@ -1,0 +1,8 @@
+{
+  "name": "com.krabos.exporter",
+  "version": "0.4.0",
+  "displayName": "KrabOS Game Exporter (.KBG)",
+  "description": "Exports 2D/platformer Unity scenes directly into KrabOS .KBG binary game bundles playable natively inside KrabOS KrabPlay.",
+  "unity": "2020.3",
+  "keywords": ["krabos", "exporter", "osdev", "rust", "kbg"]
+}

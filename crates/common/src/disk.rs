@@ -476,6 +476,12 @@ pub fn install_krabos(
     let readme_clusters = write_cluster_data(dev, &esp_layout, readme_cluster, payload.readme)?;
     next_cluster += readme_clusters;
 
+    let mut demo_buf = [0u8; 512];
+    let demo_len = crate::kbg::KbgGame::demo_platformer().serialize(&mut demo_buf)?;
+    let demo_cluster = next_cluster;
+    let demo_clusters = write_cluster_data(dev, &esp_layout, demo_cluster, &demo_buf[..demo_len])?;
+    next_cluster += demo_clusters;
+
     let mut dir = [0u8; SECTOR_SIZE];
     dir.fill(0);
     write_dir_entry(&mut dir, 0, b"KRABOS_ESP ", 0x08, 0, 0);
@@ -501,6 +507,7 @@ pub fn install_krabos(
     write_dir_entry(&mut dir, 1, b"..         ", 0x10, 0, 0);
     write_dir_entry(&mut dir, 2, b"KERNEL  BIN", 0x20, kernel_cluster, payload.kernel_bin.len() as u32);
     write_dir_entry(&mut dir, 3, b"OS      CFG", 0x20, cfg_cluster, cfg_len as u32);
+    write_dir_entry(&mut dir, 4, b"DEMO    KBG", 0x20, demo_cluster, demo_len as u32);
     write_cluster_data(dev, &esp_layout, 5, &dir)?;
 
     let mut fat_cache = [0u8; SECTOR_SIZE];
@@ -514,6 +521,7 @@ pub fn install_krabos(
     link_chain(dev, &esp_layout, &mut fat_cache, &mut cached_sec, kernel_cluster, kernel_clusters)?;
     link_chain(dev, &esp_layout, &mut fat_cache, &mut cached_sec, cfg_cluster, cfg_clusters)?;
     link_chain(dev, &esp_layout, &mut fat_cache, &mut cached_sec, readme_cluster, readme_clusters)?;
+    link_chain(dev, &esp_layout, &mut fat_cache, &mut cached_sec, demo_cluster, demo_clusters)?;
     flush_fat_cache(dev, &esp_layout, &mut fat_cache, &mut cached_sec)?;
     write_fat32_headers(dev, &esp_layout, b"KRABOS_ESP ", 0x4B52_4142, next_cluster - 2, next_cluster)?;
 

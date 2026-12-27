@@ -278,7 +278,7 @@ fn draw_boot_menu(
 
     canvas.draw_glass_panel(px, py, cw, ch, 16, 0x0B1122, 185, 0xFFFFFF, 55, true);
     canvas.draw_crab_logo(px + 30, py + 28, 4, accent);
-    canvas.draw_str_bold(px + 96, py + 30, "KrabOS 0.3", 0xFFFFFF, 2, 2);
+    canvas.draw_str_bold(px + 96, py + 30, "KrabOS 0.4", 0xFFFFFF, 2, 2);
     canvas.draw_str(
         px + 96,
         py + 54,
@@ -304,17 +304,17 @@ fn draw_boot_menu(
 
     let items: [&str; 5] = if ru {
         [
-            "Запустить KrabOS 0.3  (Обычный режим)",
-            "Запустить KrabOS 0.3  (Подробный лог)",
-            "Запустить KrabOS 0.3  (Безопасный режим)",
+            "Запустить KrabOS 0.4  (Обычный режим)",
+            "Запустить KrabOS 0.4  (Подробный лог)",
+            "Запустить KrabOS 0.4  (Безопасный режим)",
             "Перезагрузить компьютер",
             "Выключить питание",
         ]
     } else {
         [
-            "Start KrabOS 0.3  (Normal Mode)",
-            "Start KrabOS 0.3  (Verbose Serial)",
-            "Start KrabOS 0.3  (Safe Mode)",
+            "Start KrabOS 0.4  (Normal Mode)",
+            "Start KrabOS 0.4  (Verbose Serial)",
+            "Start KrabOS 0.4  (Safe Mode)",
             "Restart System",
             "Power Off",
         ]
