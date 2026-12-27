@@ -482,6 +482,12 @@ pub fn install_krabos(
     let demo_clusters = write_cluster_data(dev, &esp_layout, demo_cluster, &demo_buf[..demo_len])?;
     next_cluster += demo_clusters;
 
+    let mut vg_buf = [0u8; 512];
+    let vg_len = crate::kbg::KbgGame::voltgrid_level().serialize(&mut vg_buf)?;
+    let vg_cluster = next_cluster;
+    let vg_clusters = write_cluster_data(dev, &esp_layout, vg_cluster, &vg_buf[..vg_len])?;
+    next_cluster += vg_clusters;
+
     let mut dir = [0u8; SECTOR_SIZE];
     dir.fill(0);
     write_dir_entry(&mut dir, 0, b"KRABOS_ESP ", 0x08, 0, 0);
@@ -508,6 +514,7 @@ pub fn install_krabos(
     write_dir_entry(&mut dir, 2, b"KERNEL  BIN", 0x20, kernel_cluster, payload.kernel_bin.len() as u32);
     write_dir_entry(&mut dir, 3, b"OS      CFG", 0x20, cfg_cluster, cfg_len as u32);
     write_dir_entry(&mut dir, 4, b"DEMO    KBG", 0x20, demo_cluster, demo_len as u32);
+    write_dir_entry(&mut dir, 5, b"VOLTGRIDKBG", 0x20, vg_cluster, vg_len as u32);
     write_cluster_data(dev, &esp_layout, 5, &dir)?;
 
     let mut fat_cache = [0u8; SECTOR_SIZE];
@@ -522,6 +529,7 @@ pub fn install_krabos(
     link_chain(dev, &esp_layout, &mut fat_cache, &mut cached_sec, cfg_cluster, cfg_clusters)?;
     link_chain(dev, &esp_layout, &mut fat_cache, &mut cached_sec, readme_cluster, readme_clusters)?;
     link_chain(dev, &esp_layout, &mut fat_cache, &mut cached_sec, demo_cluster, demo_clusters)?;
+    link_chain(dev, &esp_layout, &mut fat_cache, &mut cached_sec, vg_cluster, vg_clusters)?;
     flush_fat_cache(dev, &esp_layout, &mut fat_cache, &mut cached_sec)?;
     write_fat32_headers(dev, &esp_layout, b"KRABOS_ESP ", 0x4B52_4142, next_cluster - 2, next_cluster)?;
 

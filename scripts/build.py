@@ -203,7 +203,7 @@ def main() -> None:
     make_fat16_efi_img(installer_efi.read_bytes(), efiboot_img, size_mb=8)
 
     # 6. Build bootable EFI ISO with xorriso (use relative paths to avoid non-ASCII issues)
-    iso_name = "krabos-v0.4.iso"
+    iso_name = "krabos-v0.5.iso"
     iso_out = DIST_DIR / iso_name
     if iso_out.exists():
         iso_out.unlink()
@@ -212,7 +212,7 @@ def main() -> None:
             XORRISO,
             "-as", "mkisofs",
             "-R", "-J",
-            "-V", "KRABOS_04_INST",
+            "-V", "KRABOS_05_INST",
             "-e", "efiboot.img",
             "-no-emul-boot",
             "-isohybrid-gpt-basdat",

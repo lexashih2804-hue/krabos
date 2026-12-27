@@ -174,6 +174,49 @@ impl KbgGame {
         g.entities[..list.len()].copy_from_slice(&list);
         g
     }
+
+    /// VoltGrid-themed platformer level using `D:\voltgrid\код\Assets\Scripts\VoltGrid\GameConfig.cs` palette.
+    pub fn voltgrid_level() -> Self {
+        let mut g = Self {
+            mode: 1,
+            bg_rgb: 0x10141E, // GameConfig.UiPanel
+            title: [0; 32],
+            title_len: 0,
+            count: 0,
+            entities: [KbgEntity::empty(); MAX_ENTITIES],
+        };
+        let t = b"VoltGrid: Mines & Lift";
+        g.title[..t.len()].copy_from_slice(t);
+        g.title_len = t.len();
+        let list = [
+            // Mine floor & cyan gantry bridges
+            KbgEntity { kind: KIND_SOLID, x: 0, y: 218, w: 384, h: 22, rgb: 0x1E2636 },
+            KbgEntity { kind: KIND_SOLID, x: 34, y: 174, w: 72, h: 10, rgb: 0x5EE0FF },
+            KbgEntity { kind: KIND_SOLID, x: 136, y: 142, w: 78, h: 10, rgb: 0x5EE0FF },
+            KbgEntity { kind: KIND_SOLID, x: 244, y: 112, w: 76, h: 10, rgb: 0x5EE0FF },
+            KbgEntity { kind: KIND_SOLID, x: 164, y: 80, w: 62, h: 10, rgb: 0x465C78 },
+            KbgEntity { kind: KIND_SOLID, x: 312, y: 158, w: 58, h: 10, rgb: 0x5EE0FF },
+            // Electrician player
+            KbgEntity { kind: KIND_PLAYER, x: 16, y: 196, w: 16, h: 18, rgb: 0x5EE0FF },
+            // Energy crystals (UiBattery = #FACE54)
+            KbgEntity { kind: KIND_COIN, x: 64, y: 152, w: 12, h: 12, rgb: 0xFACE54 },
+            KbgEntity { kind: KIND_COIN, x: 168, y: 120, w: 12, h: 12, rgb: 0xFACE54 },
+            KbgEntity { kind: KIND_COIN, x: 188, y: 58, w: 12, h: 12, rgb: 0xFACE54 },
+            KbgEntity { kind: KIND_COIN, x: 274, y: 90, w: 12, h: 12, rgb: 0xFACE54 },
+            KbgEntity { kind: KIND_COIN, x: 334, y: 136, w: 12, h: 12, rgb: 0xFACE54 },
+            // Spark hazards (UiWarn = #FF7860)
+            KbgEntity { kind: KIND_HAZARD, x: 122, y: 206, w: 38, h: 12, rgb: 0xFF7860 },
+            KbgEntity { kind: KIND_HAZARD, x: 224, y: 206, w: 42, h: 12, rgb: 0xFF7860 },
+            // City Lift / Goal (UiGood = #78F0AA)
+            KbgEntity { kind: KIND_GOAL, x: 338, y: 184, w: 24, h: 34, rgb: 0x78F0AA },
+            // Lamp decor
+            KbgEntity { kind: KIND_DECOR, x: 90, y: 42, w: 6, h: 6, rgb: 0xFACE54 },
+            KbgEntity { kind: KIND_DECOR, x: 290, y: 34, w: 6, h: 6, rgb: 0x5EE0FF },
+        ];
+        g.count = list.len();
+        g.entities[..list.len()].copy_from_slice(&list);
+        g
+    }
 }
 
 #[cfg(test)]

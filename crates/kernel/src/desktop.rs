@@ -13,6 +13,7 @@ use common::kbg::{
     KbgGame, ARENA_H, ARENA_W, KIND_COIN, KIND_DECOR, KIND_GOAL, KIND_HAZARD, KIND_PLAYER,
     KIND_SOLID, MAX_ENTITIES,
 };
+use common::voltgrid::VoltGridPuzzle;
 
 use crate::arch::{self, KeyEvent, TICKS};
 use crate::drivers::ahci::AhciDisk;
@@ -33,7 +34,7 @@ const PAINT_W: usize = 152;
 const PAINT_H: usize = 96;
 static mut PAINT_BUF: [u32; PAINT_W * PAINT_H] = [0x090E1C; PAINT_W * PAINT_H];
 
-const NUM_APPS: usize = 9;
+const NUM_APPS: usize = 10;
 const APP_FILES: usize = 0;
 const APP_NOTES: usize = 1;
 const APP_DEVICES: usize = 2;
@@ -43,6 +44,7 @@ const APP_SNAKE: usize = 5;
 const APP_CALC: usize = 6;
 const APP_PAINT: usize = 7;
 const APP_PLAY: usize = 8;
+const APP_VOLT: usize = 9;
 
 const C_OK: u32 = 0x34D399;
 const C_ERR: u32 = 0xF87171;
@@ -148,6 +150,9 @@ pub struct Desktop<'a> {
     kbg_score: u32,
     kbg_state: u8, // 0=playing, 1=won, 2=dead
     kbg_tick: u64,
+
+    // Native VoltGrid wire puzzle (ported from D:\voltgrid\код\...\MiniGame.cs)
+    vg_puzzle: VoltGridPuzzle,
 }
 
 impl<'a> Desktop<'a> {
@@ -187,6 +192,7 @@ impl<'a> Desktop<'a> {
             Window { open: false,    minimized: false, maximized: false, x: 340, y: 124, w: 268, h: 320, rx: 0, ry: 0, rw: 268, rh: 320 }, // Calc
             Window { open: false,    minimized: false, maximized: false, x: 260, y: 104, w: 348, h: 304, rx: 0, ry: 0, rw: 348, rh: 304 }, // Paint
             Window { open: false,    minimized: false, maximized: false, x: 250, y: 100, w: 424, h: 344, rx: 0, ry: 0, rw: 424, rh: 344 }, // KrabPlay
+            Window { open: open_def, minimized: false, maximized: false, x: 318, y: 120, w: 364, h: 368, rx: 0, ry: 0, rw: 364, rh: 368 }, // VoltGrid
         ];
 
         unsafe {
@@ -209,7 +215,7 @@ impl<'a> Desktop<'a> {
             cpu_brand,
             cpu_brand_len,
             wins,
-            z_order: [APP_NOTES, APP_MONITOR, APP_SETTINGS, APP_SNAKE, APP_CALC, APP_PAINT, APP_PLAY, APP_FILES, APP_DEVICES],
+            z_order: [APP_NOTES, APP_MONITOR, APP_SETTINGS, APP_SNAKE, APP_CALC, APP_PAINT, APP_PLAY, APP_FILES, APP_DEVICES, APP_VOLT],
             dragging: None,
             prev_left: false,
             prev_right: false,
@@ -251,9 +257,9 @@ impl<'a> Desktop<'a> {
             calc_fresh: true,
             paint_color_idx: 1,
             paint_brush: 2,
-            kbg_game: KbgGame::demo_platformer(),
-            kbg_px: 22,
-            kbg_py: 194,
+            kbg_game: KbgGame::voltgrid_level(),
+            kbg_px: 16,
+            kbg_py: 196,
             kbg_pw: 16,
             kbg_ph: 18,
             kbg_vy: 0,
@@ -262,6 +268,7 @@ impl<'a> Desktop<'a> {
             kbg_score: 0,
             kbg_state: 0,
             kbg_tick: 0,
+            vg_puzzle: VoltGridPuzzle::new(0, arch::read_tsc() | 1),
         };
         d.rebuild_wallpaper();
         d.reset_kbg();
@@ -307,7 +314,8 @@ impl<'a> Desktop<'a> {
             (Language::Ru, APP_SNAKE) => "Змейка",
             (Language::Ru, APP_CALC) => "Калькулятор",
             (Language::Ru, APP_PAINT) => "Рисовалка",
-            (Language::Ru, _) => "KrabPlay (.KBG)",
+            (Language::Ru, APP_PLAY) => "KrabPlay (.KBG)",
+            (Language::Ru, _) => "VoltGrid: Провода",
             (Language::En, APP_FILES) => "Files (GPT/FAT32)",
             (Language::En, APP_NOTES) => "Notepad (RU/EN)",
             (Language::En, APP_DEVICES) => "Devices & Drivers",
@@ -316,7 +324,8 @@ impl<'a> Desktop<'a> {
             (Language::En, APP_SNAKE) => "Snake",
             (Language::En, APP_CALC) => "Calculator",
             (Language::En, APP_PAINT) => "Paint",
-            (Language::En, _) => "KrabPlay (.KBG)",
+            (Language::En, APP_PLAY) => "KrabPlay (.KBG)",
+            (Language::En, _) => "VoltGrid: Wires",
         }
     }
 
@@ -330,7 +339,8 @@ impl<'a> Desktop<'a> {
             (Language::Ru, APP_SNAKE) => "Змейка",
             (Language::Ru, APP_CALC) => "Кальк.",
             (Language::Ru, APP_PAINT) => "Paint",
-            (Language::Ru, _) => "Игры",
+            (Language::Ru, APP_PLAY) => "Игры",
+            (Language::Ru, _) => "VoltGrid",
             (Language::En, APP_FILES) => "Files",
             (Language::En, APP_NOTES) => "Notes",
             (Language::En, APP_DEVICES) => "Devices",
@@ -339,7 +349,8 @@ impl<'a> Desktop<'a> {
             (Language::En, APP_SNAKE) => "Snake",
             (Language::En, APP_CALC) => "Calc",
             (Language::En, APP_PAINT) => "Paint",
-            (Language::En, _) => "KrabPlay",
+            (Language::En, APP_PLAY) => "KrabPlay",
+            (Language::En, _) => "VoltGrid",
         }
     }
 
@@ -353,7 +364,8 @@ impl<'a> Desktop<'a> {
             APP_SNAKE => 0xFB7185,
             APP_CALC => 0x60A5FA,
             APP_PAINT => 0xF472B6,
-            _ => 0x2DD4BF,
+            APP_PLAY => 0x2DD4BF,
+            _ => 0x5EE0FF,
         }
     }
 
@@ -543,7 +555,7 @@ impl<'a> Desktop<'a> {
     fn dock_rect(&self) -> (usize, usize, usize, usize) {
         let w = self.canvas.width();
         let h = self.canvas.height();
-        let dw = 738usize.min(w.saturating_sub(16));
+        let dw = 784usize.min(w.saturating_sub(16));
         let dh = 52usize;
         (w.saturating_sub(dw) / 2, h.saturating_sub(dh + 12), dw, dh)
     }
@@ -769,7 +781,7 @@ impl<'a> Desktop<'a> {
                     1 => self.focus_window(APP_FILES),
                     2 => self.focus_window(APP_CALC),
                     3 => self.focus_window(APP_PAINT),
-                    4 => self.focus_window(APP_PLAY),
+                    4 => self.focus_window(APP_VOLT),
                     5 => { self.cfg.theme = self.cfg.theme.next(); self.rebuild_wallpaper(); }
                     6 => self.cfg.lang = self.cfg.lang.toggle(),
                     _ => self.focus_window(APP_SETTINGS),
@@ -792,7 +804,7 @@ impl<'a> Desktop<'a> {
             }
             let mut ix = dx as i32 + 64;
             for id in 0..NUM_APPS {
-                if x >= ix && x <= ix + 40 {
+                if x >= ix && x <= ix + 38 {
                     if self.top_window() == Some(id) {
                         self.wins[id].minimized = true;
                     } else {
@@ -802,7 +814,7 @@ impl<'a> Desktop<'a> {
                     self.dirty = true;
                     return;
                 }
-                ix += 44;
+                ix += 42;
             }
             let lang_x = (dx + dw - 182) as i32;
             if x >= lang_x && x <= lang_x + 38 {
@@ -982,9 +994,38 @@ impl<'a> Desktop<'a> {
                 }
             }
             APP_PLAY => {
-                if ry >= 264 && ry <= 294 && rx >= 292 && rx <= 404 {
-                    self.reset_kbg();
+                if ry >= 264 && ry <= 294 {
+                    if rx >= 292 && rx <= 404 {
+                        self.reset_kbg();
+                        self.dirty = true;
+                    } else if rx >= 196 && rx <= 284 {
+                        self.kbg_game = if self.kbg_game.title_str().starts_with("Volt") {
+                            KbgGame::demo_platformer()
+                        } else {
+                            KbgGame::voltgrid_level()
+                        };
+                        self.reset_kbg();
+                        self.dirty = true;
+                    }
+                }
+            }
+            APP_VOLT => {
+                if rx >= 62 && rx < 62 + 3 * 80 && ry >= 26 && ry < 26 + 3 * 80 {
+                    let col = ((rx - 62) / 80).clamp(0, 2) as usize;
+                    let row = ((ry - 26) / 80).clamp(0, 2) as usize;
+                    self.vg_puzzle.rotate(row * 3 + col);
                     self.dirty = true;
+                    return;
+                }
+                if ry >= 286 && ry <= 316 {
+                    if rx >= 20 && rx <= 146 {
+                        self.vg_puzzle.load_level(self.vg_puzzle.level + 1, arch::read_tsc() | 1);
+                        self.dirty = true;
+                    } else if rx >= 158 && rx <= 336 {
+                        self.kbg_game = KbgGame::voltgrid_level();
+                        self.reset_kbg();
+                        self.focus_window(APP_PLAY);
+                    }
                 }
             }
             _ => {}
@@ -1097,16 +1138,16 @@ impl<'a> Desktop<'a> {
         for id in 0..NUM_APPS {
             let is_open = self.wins[id].open;
             let is_top = top == Some(id);
-            let hover = ms.x >= ix as i32 && ms.x <= (ix + 40) as i32 && ms.y >= dy as i32 && ms.y <= (dy + dh) as i32;
+            let hover = ms.x >= ix as i32 && ms.x <= (ix + 38) as i32 && ms.y >= dy as i32 && ms.y <= (dy + dh) as i32;
             if is_top || hover {
-                self.canvas.fill_rounded_rect_alpha(ix, dy + 7, 40, 36, 11, 0xFFFFFF, if is_top { 40 } else { 22 });
+                self.canvas.fill_rounded_rect_alpha(ix, dy + 7, 38, 36, 11, 0xFFFFFF, if is_top { 40 } else { 22 });
             }
-            self.draw_mini_icon(ix + 10, dy + 15, id, self.app_color(id));
+            self.draw_mini_icon(ix + 9, dy + 15, id, self.app_color(id));
             if is_open {
                 let ind_w = if is_top { 16 } else { 6 };
-                self.canvas.fill_rounded_rect(ix + (40 - ind_w) / 2, dy + dh - 7, ind_w, 3, 2, if is_top { accent } else { 0x94A3B8 });
+                self.canvas.fill_rounded_rect(ix + (38 - ind_w) / 2, dy + dh - 7, ind_w, 3, 2, if is_top { accent } else { 0x94A3B8 });
             }
-            ix += 44;
+            ix += 42;
         }
 
         self.canvas.fill_rect_alpha(dx + dw - 214, dy + 12, 1, dh - 24, 0xFFFFFF, 40);
@@ -1148,9 +1189,9 @@ impl<'a> Desktop<'a> {
         let x = self.ctx_x as usize;
         let y = self.ctx_y as usize;
         let items: [&str; 8] = if self.cfg.lang == Language::Ru {
-            ["Новая заметка", "Открыть Файлы", "Калькулятор", "Рисовалка", "KrabPlay (.KBG)", "Сменить тему", "Язык: RU ↔ EN", "Настройки"]
+            ["Новая заметка", "Открыть Файлы", "Калькулятор", "Рисовалка", "VoltGrid (Игра)", "Сменить тему", "Язык: RU ↔ EN", "Настройки"]
         } else {
-            ["New Note", "Open Files", "Calculator", "Paint", "KrabPlay (.KBG)", "Next Theme", "Language: EN ↔ RU", "Settings"]
+            ["New Note", "Open Files", "Calculator", "Paint", "VoltGrid (Game)", "Next Theme", "Language: EN ↔ RU", "Settings"]
         };
         self.canvas.draw_glass_panel(x, y, 200, 8 * 26 + 16, 12, 0x0B1224, 224, 0xFFFFFF, 64, true);
         for (i, lbl) in items.iter().enumerate() {
@@ -1177,7 +1218,7 @@ impl<'a> Desktop<'a> {
         self.canvas.draw_str_bold(mx + 24, my + 20, core::str::from_utf8(&gw.buf[..gw.pos]).unwrap_or(""), 0xFFFFFF, 1, 2);
         self.canvas.fill_rect_alpha(mx + 22, my + 46, mw - 44, 1, 0xFFFFFF, 32);
 
-        for id in 0..NUM_APPS {
+        for id in 0..9 {
             let col = id % 3;
             let row = id / 3;
             let tx = mx + 22 + col * 128;
@@ -1243,11 +1284,17 @@ impl<'a> Desktop<'a> {
                 self.canvas.fill_circle(x + 13, y + 8, 2, 0x38BDF8);
                 self.canvas.fill_circle(x + 10, y + 13, 2, C_OK);
             }
-            _ => {
+            APP_PLAY => {
                 self.canvas.fill_rounded_rect(x, y + 4, 20, 12, 5, color);
                 self.canvas.fill_rect(x + 4, y + 9, 6, 2, 0x090D16);
                 self.canvas.fill_rect(x + 6, y + 7, 2, 6, 0x090D16);
                 self.canvas.fill_circle(x + 15, y + 10, 2, 0xFFFFFF);
+            }
+            _ => {
+                self.canvas.fill_rounded_rect(x + 1, y + 1, 18, 16, 4, 0x10141E);
+                self.canvas.fill_rect(x + 10, y + 3, 4, 6, 0xFACE54);
+                self.canvas.fill_rect(x + 6, y + 8, 9, 3, 0x5EE0FF);
+                self.canvas.fill_rect(x + 7, y + 10, 4, 6, 0xFACE54);
             }
         }
     }
@@ -1297,6 +1344,7 @@ impl<'a> Desktop<'a> {
             APP_CALC => self.draw_app_calc(cx, cy, accent),
             APP_PAINT => self.draw_app_paint(cx, cy, accent),
             APP_PLAY => self.draw_app_play(cx, cy, accent),
+            APP_VOLT => self.draw_app_voltgrid(cx, cy),
             _ => {}
         }
     }
@@ -1480,8 +1528,68 @@ impl<'a> Desktop<'a> {
         self.canvas.draw_str_bold(ox, y + 266, core::str::from_utf8(&sw.buf[..sw.pos]).unwrap_or(""), if self.kbg_state == 1 { C_OK } else if self.kbg_state == 2 { C_ERR } else { accent }, 1, 1);
 
         self.canvas.draw_str(ox, y + 286, self.kbg_game.title_str(), C_MUTED, None, 1, 1);
+        self.canvas.fill_rounded_rect_alpha(x + 196, y + 264, 88, 28, 9, 0x5EE0FF, 55);
+        self.canvas.draw_str_bold(x + 206, y + 274, "Switch", 0x5EE0FF, 1, 1);
         self.canvas.fill_rounded_rect_alpha(x + 292, y + 264, 112, 28, 9, accent, 195);
         self.canvas.draw_str_bold(x + 318, y + 274, self.t("Restart", "Заново"), 0x090D16, 1, 1);
+    }
+
+    fn draw_app_voltgrid(&mut self, x: usize, y: usize) {
+        const VG_PANEL: u32 = 0x10141E;
+        const VG_CELL: u32 = 0x1E2636;
+        const VG_CYAN: u32 = 0x5EE0FF;
+        const VG_GOLD: u32 = 0xFACE54;
+        const VG_GOOD: u32 = 0x78F0AA;
+        const VG_OFF: u32 = 0x465C78;
+
+        let ox = x + 62;
+        let oy = y + 26;
+
+        self.canvas.fill_rounded_rect(x + 16, oy + 96, 38, 42, 8, VG_GOLD);
+        self.canvas.draw_str_bold(x + 27, oy + 113, "IN", VG_PANEL, 1, 1);
+        self.canvas.fill_rect(x + 54, oy + 113, 10, 8, VG_GOLD);
+
+        let lamp_c = if self.vg_puzzle.solved { VG_GOOD } else { VG_CELL };
+        self.canvas.fill_rect(ox + 234, oy + 113, 10, 8, if self.vg_puzzle.solved { VG_GOOD } else { VG_OFF });
+        self.canvas.fill_rounded_rect(ox + 242, oy + 96, 38, 42, 8, lamp_c);
+        self.canvas.stroke_rounded_rect_alpha(ox + 242, oy + 96, 38, 42, 8, if self.vg_puzzle.solved { VG_GOOD } else { VG_OFF }, 220);
+        self.canvas.draw_str_bold(ox + 249, oy + 113, "OK", if self.vg_puzzle.solved { VG_PANEL } else { 0x94A3B8 }, 1, 1);
+
+        for row in 0..3usize {
+            for col in 0..3usize {
+                let idx = row * 3 + col;
+                let tx = ox + col * 80;
+                let ty = oy + row * 80;
+                let pwr = self.vg_puzzle.powered[idx];
+                let m = self.vg_puzzle.mask[idx];
+                let wire_c = if pwr { VG_CYAN } else { VG_OFF };
+
+                self.canvas.fill_rounded_rect(tx, ty, 74, 74, 10, VG_CELL);
+                self.canvas.stroke_rounded_rect_alpha(tx, ty, 74, 74, 10, if pwr { VG_CYAN } else { 0x334155 }, if pwr { 200 } else { 120 });
+                self.canvas.fill_rounded_rect(tx + 31, ty + 31, 12, 12, 4, wire_c);
+                if (m & 1) != 0 { self.canvas.fill_rect(tx + 32, ty + 4, 10, 32, wire_c); }
+                if (m & 2) != 0 { self.canvas.fill_rect(tx + 38, ty + 32, 32, 10, wire_c); }
+                if (m & 4) != 0 { self.canvas.fill_rect(tx + 32, ty + 38, 10, 32, wire_c); }
+                if (m & 8) != 0 { self.canvas.fill_rect(tx + 4, ty + 32, 32, 10, wire_c); }
+            }
+        }
+
+        let mut sb = [0u8; 64];
+        let mut sw = BufWriter::new(&mut sb);
+        if self.vg_puzzle.solved {
+            sw.str(self.t("POWER ON!  ", "СВЕТ ВКЛ!  "));
+        } else {
+            sw.str(self.t("Click tiles  •  ", "Кликни плитку  •  "));
+        }
+        sw.str("Lvl "); sw.u32((self.vg_puzzle.level + 1) as u32);
+        sw.str("  M:"); sw.u32(self.vg_puzzle.moves);
+        sw.str("  W:"); sw.u32(self.vg_puzzle.wins);
+        self.canvas.draw_str_bold(x + 20, y + 6, core::str::from_utf8(&sw.buf[..sw.pos]).unwrap_or(""), if self.vg_puzzle.solved { VG_GOOD } else { VG_GOLD }, 1, 1);
+
+        self.canvas.fill_rounded_rect_alpha(x + 20, y + 286, 126, 30, 9, VG_CYAN, 200);
+        self.canvas.draw_str_bold(x + 36, y + 297, self.t("Next Level", "След. схема"), VG_PANEL, 1, 1);
+        self.canvas.fill_rounded_rect_alpha(x + 158, y + 286, 178, 30, 9, VG_GOLD, 200);
+        self.canvas.draw_str_bold(x + 174, y + 297, self.t("Mines & Lift (.KBG)", "Шахта и Лифт (.KBG)"), VG_PANEL, 1, 1);
     }
 
     fn draw_app_devices(&mut self, x: usize, y: usize, w: usize, accent: u32) {

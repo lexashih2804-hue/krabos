@@ -9,3 +9,4 @@ pub mod gfx;
 pub mod kbg;
 pub mod uefi;
 pub mod vmmouse;
+pub mod voltgrid;
