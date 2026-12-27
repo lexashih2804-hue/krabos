@@ -44,7 +44,7 @@ pub extern "sysv64" fn _start(boot_info: *const BootInfo) -> ! {
 extern "sysv64" fn kernel_main(boot_info_ptr: *const BootInfo) -> ! {
     arch::cli();
     common::uefi::serial_init();
-    serial_write_str("\n[KERNEL] KrabOS 0.2 GUI Desktop Kernel entered!\n");
+    serial_write_str("\n[KERNEL] KrabOS 0.3 Aurora GUI Desktop Kernel entered!\n");
 
     if boot_info_ptr.is_null() {
         serial_write_str("[KERNEL] FATAL: BootInfo pointer is null!\n");
@@ -67,12 +67,14 @@ extern "sysv64" fn kernel_main(boot_info_ptr: *const BootInfo) -> ! {
     arch::init_pic_and_pit();
     serial_write_str("[KERNEL] GDT, Paging, IDT, PIC (IRQ0/1/2/12), PIT ready\n");
 
-    // 1. PS/2 Mouse driver
-    let mouse_ok = mouse::init(info.fb.width as usize, info.fb.height as usize);
-    serial_write_str(if mouse_ok {
-        "[DRV] PS/2 Mouse (IRQ12): OK\n"
+    // 1. PS/2 + VMware vmmouse driver
+    let (mouse_ok, vm_ok) = mouse::init(info.fb.width as usize, info.fb.height as usize);
+    serial_write_str(if vm_ok {
+        "[DRV] Mouse: VMware vmmouse absolute pointer + PS/2 OK\n"
+    } else if mouse_ok {
+        "[DRV] Mouse: PS/2 (IRQ12) OK\n"
     } else {
-        "[DRV] PS/2 Mouse (IRQ12): not detected\n"
+        "[DRV] Mouse: not detected\n"
     });
 
     // 2. CMOS RTC clock
@@ -154,10 +156,16 @@ extern "sysv64" fn kernel_main(boot_info_ptr: *const BootInfo) -> ! {
     }
 
     desktop.tick();
+    // Drain any leftover key/mouse bytes from UEFI before enabling IRQs (edge-triggered i8042!)
+    mouse::drain_i8042();
     arch::sti();
-    serial_write_str("[KERNEL] KrabOS 0.2 Desktop GUI ready (zero terminal)!\n");
+    serial_write_str("[KERNEL] KrabOS 0.3 Aurora Desktop GUI ready!\n");
 
     loop {
+        arch::cli();
+        arch::poll_ps2();
+        mouse::poll_vmmouse();
+        arch::sti();
         while let Some(ev) = arch::pop_key() {
             desktop.handle_key(ev);
         }

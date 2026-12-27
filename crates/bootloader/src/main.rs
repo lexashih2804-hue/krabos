@@ -5,11 +5,11 @@ use core::ffi::c_void;
 use core::panic::PanicInfo;
 
 use common::bootinfo::{
-    BootInfo, BOOT_INFO_MAGIC, BOOT_MODE_NORMAL, BOOT_MODE_SAFE, BOOT_MODE_VERBOSE, MAX_CFG_BYTES,
-    MAX_MEM_REGIONS, MemRegion,
+    BootInfo, MemRegion, BOOT_INFO_MAGIC, BOOT_MODE_NORMAL, BOOT_MODE_SAFE, BOOT_MODE_VERBOSE,
+    MAX_CFG_BYTES, MAX_MEM_REGIONS,
 };
-use common::config::{BufWriter, OsConfig};
-use common::gfx::Canvas;
+use common::config::{BufWriter, Language, OsConfig};
+use common::gfx::{aurora_pixel, Canvas};
 use common::uefi::{
     find_rsdp, init_gop, serial_init, serial_write_str, BootServices, FileProtocol, Handle,
     InputKey, LoadedImageProtocol, MemoryDescriptor, SimpleFileSystemProtocol, SystemTable,
@@ -19,6 +19,9 @@ use common::uefi::{
 };
 
 const MAX_KERNEL_BYTES: usize = 4 * 1024 * 1024;
+const MAX_W: usize = 1280;
+const MAX_H: usize = 800;
+
 const PT_LOAD: u32 = 1;
 const PT_DYNAMIC: u32 = 2;
 const DT_NULL: i64 = 0;
@@ -27,6 +30,12 @@ const DT_RELASZ: i64 = 8;
 const R_X86_64_RELATIVE: u32 = 8;
 
 static mut BOOT_INFO: BootInfo = BootInfo::empty();
+
+#[repr(C, align(4096))]
+struct FbBuf([u32; MAX_W * MAX_H]);
+
+static mut BACKBUF: FbBuf = FbBuf([0; MAX_W * MAX_H]);
+static mut WALLBUF: FbBuf = FbBuf([0; MAX_W * MAX_H]);
 
 #[inline]
 fn u16_le(b: &[u8], off: usize) -> u16 {
@@ -116,16 +125,9 @@ unsafe fn read_file_into(
     Ok(total)
 }
 
-/// Load an ELF64 kernel image into UEFI-allocated pages and apply R_X86_64_RELATIVE relocations.
-unsafe fn load_elf64_kernel(
-    bs: &BootServices,
-    data: &[u8],
-) -> Result<(u64, u64), &'static str> {
-    if data.len() < 64 || &data[0..4] != b"\x7FELF" {
-        return Err("Invalid ELF64 magic");
-    }
-    if data[4] != 2 || data[5] != 1 {
-        return Err("Kernel must be ELF64 little-endian");
+unsafe fn load_elf64_kernel(bs: &BootServices, data: &[u8]) -> Result<(u64, u64), &'static str> {
+    if data.len() < 64 || &data[0..4] != b"\x7FELF" || data[4] != 2 || data[5] != 1 {
+        return Err("Invalid ELF64 kernel");
     }
     if u16_le(data, 18) != 0x3E {
         return Err("Kernel must target x86_64");
@@ -164,23 +166,18 @@ unsafe fn load_elf64_kernel(
         return Err("No PT_LOAD segments");
     }
 
-    let span = (max_va - min_va) as usize;
-    let pages = span.div_ceil(4096);
+    let pages = ((max_va - min_va) as usize).div_ceil(4096);
     let mut load_base = 0u64;
     if (bs.allocate_pages)(ALLOCATE_ANY_PAGES, EFI_LOADER_CODE, pages, &mut load_base)
         != EFI_SUCCESS
     {
         return Err("AllocatePages failed for kernel");
     }
-
-    // Zero allocated memory
     core::ptr::write_bytes(load_base as *mut u8, 0, pages * 4096);
 
-    // Copy PT_LOAD segments
     for i in 0..e_phnum {
         let off = e_phoff + i * e_phentsize;
-        let p_type = u32_le(data, off);
-        if p_type != PT_LOAD {
+        if u32_le(data, off) != PT_LOAD {
             continue;
         }
         let p_offset = u64_le(data, off + 8) as usize;
@@ -193,11 +190,13 @@ unsafe fn load_elf64_kernel(
         if p_offset + p_filesz > data.len() {
             return Err("Segment extends past ELF file");
         }
-        let dst = (load_base + (p_vaddr - min_va)) as *mut u8;
-        core::ptr::copy_nonoverlapping(data.as_ptr().add(p_offset), dst, p_filesz);
+        core::ptr::copy_nonoverlapping(
+            data.as_ptr().add(p_offset),
+            (load_base + (p_vaddr - min_va)) as *mut u8,
+            p_filesz,
+        );
     }
 
-    // Apply R_X86_64_RELATIVE relocations if present (PIE kernel)
     let load_bias = load_base.wrapping_sub(min_va);
     if let Some(dv) = dyn_vaddr {
         let dyn_ptr = (load_base + (dv - min_va)) as *const u8;
@@ -205,16 +204,8 @@ unsafe fn load_elf64_kernel(
         let mut rela_sz = 0usize;
         let mut pos = 0usize;
         while pos + 16 <= dyn_size {
-            let tag = i64::from_le_bytes(
-                core::slice::from_raw_parts(dyn_ptr.add(pos), 8)
-                    .try_into()
-                    .unwrap(),
-            );
-            let val = u64::from_le_bytes(
-                core::slice::from_raw_parts(dyn_ptr.add(pos + 8), 8)
-                    .try_into()
-                    .unwrap(),
-            );
+            let tag = i64::from_le_bytes(core::slice::from_raw_parts(dyn_ptr.add(pos), 8).try_into().unwrap());
+            let val = u64::from_le_bytes(core::slice::from_raw_parts(dyn_ptr.add(pos + 8), 8).try_into().unwrap());
             if tag == DT_NULL {
                 break;
             } else if tag == DT_RELA {
@@ -225,41 +216,43 @@ unsafe fn load_elf64_kernel(
             pos += 16;
         }
         if rela_addr != 0 && rela_sz > 0 {
-            // In ELF64 PIE linked at min_va, DT_RELA is a virtual address inside PT_LOAD.
             let rela_ptr = (load_base + (rela_addr - min_va)) as *const u8;
             let mut roff = 0usize;
             while roff + 24 <= rela_sz {
-                let r_offset = u64::from_le_bytes(
-                    core::slice::from_raw_parts(rela_ptr.add(roff), 8)
-                        .try_into()
-                        .unwrap(),
-                );
-                let r_info = u64::from_le_bytes(
-                    core::slice::from_raw_parts(rela_ptr.add(roff + 8), 8)
-                        .try_into()
-                        .unwrap(),
-                );
-                let r_addend = i64::from_le_bytes(
-                    core::slice::from_raw_parts(rela_ptr.add(roff + 16), 8)
-                        .try_into()
-                        .unwrap(),
-                );
-                let r_type = (r_info & 0xFFFF_FFFF) as u32;
-                if r_type == R_X86_64_RELATIVE {
+                let r_offset = u64::from_le_bytes(core::slice::from_raw_parts(rela_ptr.add(roff), 8).try_into().unwrap());
+                let r_info = u64::from_le_bytes(core::slice::from_raw_parts(rela_ptr.add(roff + 8), 8).try_into().unwrap());
+                let r_addend = i64::from_le_bytes(core::slice::from_raw_parts(rela_ptr.add(roff + 16), 8).try_into().unwrap());
+                if (r_info & 0xFFFF_FFFF) as u32 == R_X86_64_RELATIVE {
                     let target = (load_base + (r_offset - min_va)) as *mut u64;
-                    let patched = (load_bias as i64).wrapping_add(r_addend) as u64;
-                    target.write_unaligned(patched);
+                    target.write_unaligned((load_bias as i64).wrapping_add(r_addend) as u64);
                 }
                 roff += 24;
             }
         }
     }
 
-    let entry = load_base + (e_entry - min_va);
-    Ok((load_base, entry))
+    Ok((load_base, load_base + (e_entry - min_va)))
 }
 
-unsafe fn draw_boot_menu(
+fn cache_wallpaper(canvas: &Canvas, cfg: &OsConfig) {
+    let w = canvas.width().min(MAX_W);
+    let h = canvas.height().min(MAX_H);
+    let wp = unsafe { core::ptr::addr_of_mut!(WALLBUF.0) as *mut u32 };
+    let bgr = canvas.fb.is_bgr != 0;
+    for y in 0..h {
+        for x in 0..w {
+            let rgb = aurora_pixel(x, y, w, h, cfg.theme);
+            let encoded = if bgr {
+                rgb & 0x00FF_FFFF
+            } else {
+                ((rgb & 0xFF) << 16) | (rgb & 0xFF00) | ((rgb >> 16) & 0xFF)
+            };
+            unsafe { *wp.add(y * w + x) = encoded };
+        }
+    }
+}
+
+fn draw_boot_menu(
     canvas: &mut Canvas,
     cfg: &OsConfig,
     selected: usize,
@@ -267,85 +260,111 @@ unsafe fn draw_boot_menu(
     kernel_size: usize,
 ) {
     let accent = cfg.theme.rgb();
+    let ru = cfg.lang == Language::Ru;
     let w = canvas.width();
     let h = canvas.height();
-    let px = (w.saturating_sub(680)) / 2;
-    let py = (h.saturating_sub(420)) / 2;
 
-    canvas.clear(0x090D16);
-    canvas.fill_rect(0, 0, w, 4, accent);
-    canvas.draw_panel(px, py, 680, 420, 0x0F172A, 0x263449);
-    canvas.draw_crab_logo(px + 28, py + 24, 4, accent);
-    canvas.draw_str(px + 98, py + 26, "KrabOS Boot Manager", 0xF8FAFC, None, 2, 2);
+    if let Some(bb) = canvas.backbuf {
+        let wp = unsafe { core::ptr::addr_of!(WALLBUF.0) as *const u32 };
+        unsafe { core::ptr::copy_nonoverlapping(wp, bb, w.min(MAX_W) * h.min(MAX_H)) };
+    } else {
+        canvas.draw_aurora_wallpaper(cfg.theme);
+    }
 
-    let mut sub = [0u8; 72];
-    let mut sw = BufWriter::new(&mut sub);
-    sw.str("Host: ");
-    sw.str(cfg.username());
-    sw.str("@");
-    sw.str(cfg.hostname());
-    sw.str("  |  Kernel: ");
-    sw.u32((kernel_size / 1024) as u32);
-    sw.str(" KiB ELF64");
+    let cw = 640usize;
+    let ch = 412usize;
+    let px = w.saturating_sub(cw) / 2;
+    let py = h.saturating_sub(ch) / 2;
+
+    canvas.draw_glass_panel(px, py, cw, ch, 16, 0x0B1122, 185, 0xFFFFFF, 55, true);
+    canvas.draw_crab_logo(px + 30, py + 28, 4, accent);
+    canvas.draw_str_bold(px + 96, py + 30, "KrabOS 0.3", 0xFFFFFF, 2, 2);
     canvas.draw_str(
-        px + 98,
-        py + 52,
-        core::str::from_utf8(&sw.buf[..sw.pos]).unwrap_or(""),
-        0x94A3B8,
+        px + 96,
+        py + 54,
+        if ru { "Менеджер загрузки UEFI" } else { "UEFI Boot Manager" },
+        0xCBD5E1,
         None,
         1,
         1,
     );
-    canvas.fill_rect(px + 24, py + 82, 632, 2, 0x1E293B);
 
-    const ITEMS: [&str; 5] = [
-        "Boot KrabOS 0.1  (Normal Mode)",
-        "Boot KrabOS 0.1  (Verbose Serial Mode)",
-        "Boot KrabOS 0.1  (Safe Mode)",
-        "Reboot Machine",
-        "Power Off",
-    ];
-    for (i, label) in ITEMS.iter().enumerate() {
-        let iy = py + 106 + i * 44;
+    let mut badge = [0u8; 64];
+    let mut bw = BufWriter::new(&mut badge);
+    bw.str(cfg.username());
+    bw.str("@");
+    bw.str(cfg.hostname());
+    bw.str("  •  ");
+    bw.u32((kernel_size / 1024) as u32);
+    bw.str(" KiB");
+    let bstr = core::str::from_utf8(&bw.buf[..bw.pos]).unwrap_or("");
+    let bwid = Canvas::text_width(bstr, 1) + 22;
+    canvas.fill_rounded_rect_alpha(px + cw - bwid - 26, py + 34, bwid, 26, 13, 0xFFFFFF, 22);
+    canvas.draw_str(px + cw - bwid - 15, py + 43, bstr, 0xE2E8F0, None, 1, 1);
+
+    let items: [&str; 5] = if ru {
+        [
+            "Запустить KrabOS 0.3  (Обычный режим)",
+            "Запустить KrabOS 0.3  (Подробный лог)",
+            "Запустить KrabOS 0.3  (Безопасный режим)",
+            "Перезагрузить компьютер",
+            "Выключить питание",
+        ]
+    } else {
+        [
+            "Start KrabOS 0.3  (Normal Mode)",
+            "Start KrabOS 0.3  (Verbose Serial)",
+            "Start KrabOS 0.3  (Safe Mode)",
+            "Restart System",
+            "Power Off",
+        ]
+    };
+
+    for (i, label) in items.iter().enumerate() {
+        let iy = py + 104 + i * 48;
         if i == selected {
-            canvas.fill_rect(px + 28, iy, 624, 34, 0x1E293B);
-            canvas.fill_rect(px + 28, iy, 6, 34, accent);
-            canvas.draw_str(px + 50, iy + 13, ">", accent, None, 1, 1);
-            canvas.draw_str(px + 68, iy + 13, label, 0xFFFFFF, None, 1, 1);
+            canvas.fill_rounded_rect_alpha(px + 28, iy, cw - 56, 38, 10, accent, 52);
+            canvas.stroke_rounded_rect_alpha(px + 28, iy, cw - 56, 38, 10, accent, 200);
+            canvas.fill_rounded_rect(px + 34, iy + 9, 4, 20, 2, accent);
+            canvas.draw_str_bold(px + 52, iy + 15, label, 0xFFFFFF, 1, 1);
         } else {
-            canvas.fill_rect(px + 28, iy, 624, 34, 0x0F172A);
-            canvas.draw_str(px + 68, iy + 13, label, 0x94A3B8, None, 1, 1);
+            canvas.fill_rounded_rect_alpha(px + 28, iy, cw - 56, 38, 10, 0xFFFFFF, 10);
+            canvas.draw_str(px + 52, iy + 15, label, 0xCBD5E1, None, 1, 1);
         }
     }
 
-    canvas.fill_rect(px + 24, py + 340, 632, 2, 0x1E293B);
-    let mut foot = [0u8; 80];
+    // Countdown / hint footer
+    let total_ms = cfg.boot_timeout_secs.max(1) as usize;
+    let pct = countdown.map(|s| ((s as usize) * 100) / total_ms).unwrap_or(0);
+    canvas.draw_progress(px + 28, py + 354, cw - 56, 8, pct, accent);
+
+    let mut foot = [0u8; 96];
     let mut fw = BufWriter::new(&mut foot);
     if let Some(secs) = countdown {
-        fw.str("Auto-booting in ");
-        fw.u32(secs);
-        fw.str("s...  (Up/Down select, Enter boot)");
+        if ru {
+            fw.str("Автозапуск через ");
+            fw.u32(secs);
+            fw.str(" с  •  ↑/↓ выбор, Enter старт");
+        } else {
+            fw.str("Auto-starting in ");
+            fw.u32(secs);
+            fw.str("s  •  Up/Down select, Enter boot");
+        }
+    } else if ru {
+        fw.str("Таймер остановлен  •  ↑/↓ выбор, Enter подтвердить");
     } else {
-        fw.str("Countdown paused.  Up/Down select, Enter confirm.");
+        fw.str("Countdown paused  •  Up/Down select, Enter confirm");
     }
     canvas.draw_str(
         px + 28,
-        py + 362,
+        py + 374,
         core::str::from_utf8(&fw.buf[..fw.pos]).unwrap_or(""),
         accent,
         None,
         1,
         1,
     );
-    canvas.draw_str(
-        px + 28,
-        py + 386,
-        "Loaded directly from GPT EFI System Partition (\\EFI\\BOOT\\BOOTX64.EFI)",
-        0x64748B,
-        None,
-        1,
-        1,
-    );
+    canvas.present();
 }
 
 fn show_error(canvas: &mut Canvas, msg: &str) {
@@ -353,14 +372,15 @@ fn show_error(canvas: &mut Canvas, msg: &str) {
     serial_write_str(msg);
     serial_write_str("\n");
     canvas.clear(0x2B0909);
-    canvas.draw_str(40, 60, "KRABOS BOOTLOADER ERROR", 0xFFFFFF, None, 2, 2);
+    canvas.draw_str_bold(40, 60, "KRABOS BOOTLOADER ERROR", 0xFFFFFF, 2, 2);
     canvas.draw_str(40, 110, msg, 0xFCA5A5, None, 1, 2);
+    canvas.present();
 }
 
 #[no_mangle]
 pub extern "efiapi" fn efi_main(image_handle: Handle, system_table: *mut SystemTable) -> usize {
     serial_init();
-    serial_write_str("\n[BOOT] KrabOS UEFI Bootloader v0.1 started\n");
+    serial_write_str("\n[BOOT] KrabOS 0.3 UEFI Bootloader started\n");
 
     let st = unsafe { &*system_table };
     let bs = unsafe { &*st.boot_services };
@@ -373,18 +393,17 @@ pub extern "efiapi" fn efi_main(image_handle: Handle, system_table: *mut SystemT
             unsafe { core::arch::asm!("hlt") };
         }
     };
-    let mut canvas = Canvas::new(fb);
-    canvas.clear(0x090D16);
-    canvas.draw_str(40, 40, "KrabOS Bootloader: reading volume...", 0xE2E8F0, None, 1, 1);
+    let mut canvas = if (fb.width as usize) <= MAX_W && (fb.height as usize) <= MAX_H {
+        Canvas::with_backbuffer(fb, unsafe { core::ptr::addr_of_mut!(BACKBUF.0) as *mut u32 })
+    } else {
+        Canvas::new(fb)
+    };
 
-    // 1. Open boot volume & read OS.CFG + KERNEL.BIN
     let root = match unsafe { open_boot_volume(image_handle, bs) } {
         Ok(r) => r,
         Err(e) => {
             show_error(&mut canvas, e);
-            loop {
-                unsafe { core::arch::asm!("hlt") };
-            }
+            loop { unsafe { core::arch::asm!("hlt") }; }
         }
     };
 
@@ -402,68 +421,39 @@ pub extern "efiapi" fn efi_main(image_handle: Handle, system_table: *mut SystemT
 
     let mut kbuf_pages_addr = 0u64;
     let kbuf_pages = MAX_KERNEL_BYTES / 4096;
-    if (bs.allocate_pages)(
-        ALLOCATE_ANY_PAGES,
-        EFI_LOADER_DATA,
-        kbuf_pages,
-        &mut kbuf_pages_addr,
-    ) != EFI_SUCCESS
+    if (bs.allocate_pages)(ALLOCATE_ANY_PAGES, EFI_LOADER_DATA, kbuf_pages, &mut kbuf_pages_addr)
+        != EFI_SUCCESS
     {
         show_error(&mut canvas, "Out of memory for kernel buffer");
-        loop {
-            unsafe { core::arch::asm!("hlt") };
-        }
+        loop { unsafe { core::arch::asm!("hlt") }; }
     }
     let kernel_len = match unsafe {
-        read_file_into(
-            root,
-            "\\OS\\KERNEL.BIN",
-            kbuf_pages_addr as *mut u8,
-            MAX_KERNEL_BYTES,
-        )
+        read_file_into(root, "\\OS\\KERNEL.BIN", kbuf_pages_addr as *mut u8, MAX_KERNEL_BYTES)
     } {
         Ok(n) if n > 64 => n,
         _ => {
             show_error(&mut canvas, "Failed to read \\OS\\KERNEL.BIN");
-            loop {
-                unsafe { core::arch::asm!("hlt") };
-            }
+            loop { unsafe { core::arch::asm!("hlt") }; }
         }
     };
     serial_write_str("[BOOT] Read \\OS\\KERNEL.BIN OK\n");
 
-    // 2. Interactive boot menu with countdown
+    cache_wallpaper(&canvas, &cfg);
+
     let mut selected = 0usize;
     let mut remaining_ms: i32 = (cfg.boot_timeout_secs as i32) * 1000;
     let mut countdown_active = true;
-    let mut last_shown_sec = u32::MAX;
-
-    unsafe {
-        draw_boot_menu(
-            &mut canvas,
-            &cfg,
-            selected,
-            Some(cfg.boot_timeout_secs as u32),
-            kernel_len,
-        );
-    }
-    last_shown_sec = cfg.boot_timeout_secs as u32;
+    let mut last_shown_sec = cfg.boot_timeout_secs as u32;
+    draw_boot_menu(&mut canvas, &cfg, selected, Some(last_shown_sec), kernel_len);
 
     let boot_mode = loop {
-        let mut key = InputKey {
-            scan_code: 0,
-            unicode_char: 0,
-        };
+        let mut key = InputKey { scan_code: 0, unicode_char: 0 };
         let con_in = unsafe { &mut *st.con_in };
         if (con_in.read_key_stroke)(con_in, &mut key) == EFI_SUCCESS {
             countdown_active = false;
             match (key.scan_code, key.unicode_char) {
-                (SCAN_UP, _) => {
-                    selected = if selected == 0 { 4 } else { selected - 1 };
-                }
-                (SCAN_DOWN, _) => {
-                    selected = (selected + 1) % 5;
-                }
+                (SCAN_UP, _) => selected = if selected == 0 { 4 } else { selected - 1 },
+                (SCAN_DOWN, _) => selected = (selected + 1) % 5,
                 (_, 0x0D) | (_, 0x0A) => match selected {
                     0 => break BOOT_MODE_NORMAL,
                     1 => break BOOT_MODE_VERBOSE,
@@ -471,12 +461,10 @@ pub extern "efiapi" fn efi_main(image_handle: Handle, system_table: *mut SystemT
                     3 => (rt.reset_system)(RESET_COLD, EFI_SUCCESS, 0, core::ptr::null()),
                     _ => (rt.reset_system)(RESET_SHUTDOWN, EFI_SUCCESS, 0, core::ptr::null()),
                 },
-                (_, 0x31..=0x33) => {
-                    break (key.unicode_char - b'1' as u16) as u32;
-                }
+                (_, 0x31..=0x33) => break (key.unicode_char - b'1' as u16) as u32,
                 _ => {}
             }
-            unsafe { draw_boot_menu(&mut canvas, &cfg, selected, None, kernel_len) };
+            draw_boot_menu(&mut canvas, &cfg, selected, None, kernel_len);
         }
 
         if countdown_active {
@@ -486,30 +474,26 @@ pub extern "efiapi" fn efi_main(image_handle: Handle, system_table: *mut SystemT
             let cur_sec = ((remaining_ms + 999) / 1000) as u32;
             if cur_sec != last_shown_sec {
                 last_shown_sec = cur_sec;
-                unsafe { draw_boot_menu(&mut canvas, &cfg, selected, Some(cur_sec), kernel_len) };
+                draw_boot_menu(&mut canvas, &cfg, selected, Some(cur_sec), kernel_len);
             }
-            let _ = (bs.stall)(100_000); // 100ms
+            let _ = (bs.stall)(100_000);
             remaining_ms -= 100;
         } else {
             let _ = (bs.stall)(30_000);
         }
     };
 
-    // 3. Load ELF64 kernel
     serial_write_str("[BOOT] Loading ELF64 kernel into memory...\n");
     let kslice = unsafe { core::slice::from_raw_parts(kbuf_pages_addr as *const u8, kernel_len) };
     let (_kbase, entry_addr) = match unsafe { load_elf64_kernel(bs, kslice) } {
         Ok(res) => res,
         Err(e) => {
             show_error(&mut canvas, e);
-            loop {
-                unsafe { core::arch::asm!("hlt") };
-            }
+            loop { unsafe { core::arch::asm!("hlt") }; }
         }
     };
     let _ = (bs.free_pages)(kbuf_pages_addr, kbuf_pages);
 
-    // 4. Populate BootInfo before ExitBootServices
     let rsdp = find_rsdp(st);
     unsafe {
         BOOT_INFO.magic = BOOT_INFO_MAGIC;
@@ -522,32 +506,21 @@ pub extern "efiapi" fn efi_main(image_handle: Handle, system_table: *mut SystemT
             .copy_from_slice(&cfg_buf[..cfg_len.min(MAX_CFG_BYTES)]);
     }
 
-    // Allocate memory map buffer (with generous slack)
-    let mut mmap_size = 64 * 1024usize;
+    let mmap_size = 64 * 1024usize;
     let mut mmap_addr = 0u64;
-    let mmap_pages = mmap_size / 4096;
-    if (bs.allocate_pages)(
-        ALLOCATE_ANY_PAGES,
-        EFI_LOADER_DATA,
-        mmap_pages,
-        &mut mmap_addr,
-    ) != EFI_SUCCESS
+    if (bs.allocate_pages)(ALLOCATE_ANY_PAGES, EFI_LOADER_DATA, mmap_size / 4096, &mut mmap_addr)
+        != EFI_SUCCESS
     {
         show_error(&mut canvas, "Failed to allocate memory map buffer");
-        loop {
-            unsafe { core::arch::asm!("hlt") };
-        }
+        loop { unsafe { core::arch::asm!("hlt") }; }
     }
 
     serial_write_str("[BOOT] Exiting UEFI Boot Services and jumping to kernel!\n");
-
     let mut map_key = 0usize;
     let mut desc_size = 0usize;
     let mut desc_ver = 0u32;
-
-    // Fetch memory map, record summary in BOOT_INFO, exit boot services (retry once if invalidated).
     let mut exited = false;
-    for _attempt in 0..3 {
+    for _ in 0..3 {
         let mut cur_size = mmap_size;
         let st_mm = (bs.get_memory_map)(
             &mut cur_size,
@@ -605,12 +578,9 @@ pub extern "efiapi" fn efi_main(image_handle: Handle, system_table: *mut SystemT
 
     if !exited {
         show_error(&mut canvas, "ExitBootServices failed");
-        loop {
-            unsafe { core::arch::asm!("hlt") };
-        }
+        loop { unsafe { core::arch::asm!("hlt") }; }
     }
 
-    // 5. Hand off directly to bare-metal KrabOS kernel!
     let entry: extern "sysv64" fn(*const BootInfo) -> ! =
         unsafe { core::mem::transmute(entry_addr as usize) };
     entry(core::ptr::addr_of!(BOOT_INFO))
@@ -619,7 +589,5 @@ pub extern "efiapi" fn efi_main(image_handle: Handle, system_table: *mut SystemT
 #[panic_handler]
 fn panic(_info: &PanicInfo) -> ! {
     serial_write_str("[BOOT] PANIC!\n");
-    loop {
-        unsafe { core::arch::asm!("hlt") };
-    }
+    loop { unsafe { core::arch::asm!("hlt") }; }
 }

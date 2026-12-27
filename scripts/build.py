@@ -203,7 +203,8 @@ def main() -> None:
     make_fat16_efi_img(installer_efi.read_bytes(), efiboot_img, size_mb=8)
 
     # 6. Build bootable EFI ISO with xorriso (use relative paths to avoid non-ASCII issues)
-    iso_out = DIST_DIR / "krabos-installer.iso"
+    iso_name = "krabos-v0.3.iso"
+    iso_out = DIST_DIR / iso_name
     if iso_out.exists():
         iso_out.unlink()
     run(
@@ -211,24 +212,30 @@ def main() -> None:
             XORRISO,
             "-as", "mkisofs",
             "-R", "-J",
-            "-V", "KRABOS_INSTALL",
+            "-V", "KRABOS_03_INST",
             "-e", "efiboot.img",
             "-no-emul-boot",
             "-isohybrid-gpt-basdat",
-            "-o", "krabos-installer.iso",
+            "-o", iso_name,
             "iso_root",
         ],
         cwd=DIST_DIR,
     )
     print(f"Built ISO: {iso_out} ({iso_out.stat().st_size} bytes)")
 
-    # 7. Prepare clean VMware VM folder
-    shutil.copy2(iso_out, VM_DIR / "krabos-installer.iso")
+    # 7. Copy to canonical names / VM folder when unlocked
+    for dst in (DIST_DIR / "krabos-installer.iso", VM_DIR / "krabos-installer.iso"):
+        try:
+            shutil.copy2(iso_out, dst)
+        except PermissionError:
+            print(f"Note: {dst} is locked by a running VM; use {iso_out}.")
     vmdk_path = VM_DIR / "krabos.vmdk"
     if not vmdk_path.exists():
         run([VDISKMANAGER, "-c", "-s", "256MB", "-a", "lsilogic", "-t", "0", vmdk_path.name], cwd=VM_DIR)
-    write_vmx(VM_DIR / "KrabOS.vmx", "krabos.vmdk", "krabos-installer.iso")
-    print(f"Prepared VMware VM: {VM_DIR / 'KrabOS.vmx'}")
+    vmx_path = VM_DIR / "KrabOS.vmx"
+    if not vmx_path.exists():
+        write_vmx(vmx_path, "krabos.vmdk", "krabos-installer.iso")
+    print(f"Prepared VMware VM: {vmx_path}")
 
 
 if __name__ == "__main__":

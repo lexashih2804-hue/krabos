@@ -1,86 +1,142 @@
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub enum AccentTheme {
-    Cyan,
-    Amber,
-    Emerald,
-    Rust,
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Language {
+    En,
+    Ru,
 }
 
-impl AccentTheme {
-    pub const ALL: [AccentTheme; 4] = [
-        AccentTheme::Rust,
-        AccentTheme::Cyan,
-        AccentTheme::Emerald,
-        AccentTheme::Amber,
-    ];
-
-    pub fn name(self) -> &'static str {
+impl Language {
+    pub fn code(self) -> &'static str {
         match self {
-            AccentTheme::Rust => "rust",
-            AccentTheme::Cyan => "cyan",
-            AccentTheme::Emerald => "emerald",
-            AccentTheme::Amber => "amber",
+            Language::En => "en",
+            Language::Ru => "ru",
         }
     }
 
     pub fn label(self) -> &'static str {
         match self {
-            AccentTheme::Rust => "Rust Orange",
-            AccentTheme::Cyan => "Cyber Cyan",
-            AccentTheme::Emerald => "Terminal Green",
-            AccentTheme::Amber => "Retro Amber",
-        }
-    }
-
-    pub fn rgb(self) -> u32 {
-        match self {
-            AccentTheme::Rust => 0xE86A33,
-            AccentTheme::Cyan => 0x38BDF8,
-            AccentTheme::Emerald => 0x34D399,
-            AccentTheme::Amber => 0xFBBF24,
+            Language::En => "English",
+            Language::Ru => "Русский",
         }
     }
 
     pub fn from_str(s: &str) -> Self {
         match s {
-            "cyan" => AccentTheme::Cyan,
+            "ru" | "RU" | "russian" => Language::Ru,
+            _ => Language::En,
+        }
+    }
+
+    pub fn toggle(self) -> Self {
+        match self {
+            Language::En => Language::Ru,
+            Language::Ru => Language::En,
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum AccentTheme {
+    Rust,
+    Sapphire,
+    Emerald,
+    Sunset,
+}
+
+impl AccentTheme {
+    pub const ALL: [AccentTheme; 4] = [
+        AccentTheme::Sapphire,
+        AccentTheme::Rust,
+        AccentTheme::Emerald,
+        AccentTheme::Sunset,
+    ];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            AccentTheme::Rust => "rust",
+            AccentTheme::Sapphire => "sapphire",
+            AccentTheme::Emerald => "emerald",
+            AccentTheme::Sunset => "sunset",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            AccentTheme::Rust => "Rust Nebula",
+            AccentTheme::Sapphire => "Sapphire Bloom",
+            AccentTheme::Emerald => "Emerald Aurora",
+            AccentTheme::Sunset => "Sunset Violet",
+        }
+    }
+
+    pub fn rgb(self) -> u32 {
+        match self {
+            AccentTheme::Rust => 0xFF7B47,
+            AccentTheme::Sapphire => 0x5CC8FF,
+            AccentTheme::Emerald => 0x3DE0A0,
+            AccentTheme::Sunset => 0xC084FC,
+        }
+    }
+
+    /// Secondary aurora orb RGB for procedural wallpaper gradients.
+    pub fn secondary_rgb(self) -> u32 {
+        match self {
+            AccentTheme::Rust => 0xA855F7,
+            AccentTheme::Sapphire => 0x4F46E5,
+            AccentTheme::Emerald => 0x0EA5E9,
+            AccentTheme::Sunset => 0xF43F5E,
+        }
+    }
+
+    pub fn from_str(s: &str) -> Self {
+        match s {
+            "cyan" | "sapphire" => AccentTheme::Sapphire,
             "emerald" | "green" => AccentTheme::Emerald,
-            "amber" | "gold" => AccentTheme::Amber,
+            "amber" | "gold" | "sunset" | "violet" => AccentTheme::Sunset,
             _ => AccentTheme::Rust,
         }
     }
 
     pub fn next(self) -> Self {
         match self {
-            AccentTheme::Rust => AccentTheme::Cyan,
-            AccentTheme::Cyan => AccentTheme::Emerald,
-            AccentTheme::Emerald => AccentTheme::Amber,
-            AccentTheme::Amber => AccentTheme::Rust,
+            AccentTheme::Sapphire => AccentTheme::Rust,
+            AccentTheme::Rust => AccentTheme::Emerald,
+            AccentTheme::Emerald => AccentTheme::Sunset,
+            AccentTheme::Sunset => AccentTheme::Sapphire,
         }
     }
 }
 
 #[derive(Clone, Copy)]
 pub struct OsConfig {
+    pub lang: Language,
+    pub tz_offset_hours: i8, // -12..=+14
     pub hostname: [u8; 32],
     pub hostname_len: usize,
     pub username: [u8; 32],
     pub username_len: usize,
     pub theme: AccentTheme,
     pub boot_timeout_secs: u8,
+    pub minimal_preset: bool,
     pub installed_disk_mb: u32,
+    pub esp_mb: u32,
+    pub data_part_mb: u32,
 }
 
 impl OsConfig {
     pub fn default_config() -> Self {
         let mut cfg = Self {
+            lang: Language::Ru,
+            tz_offset_hours: 3,
             hostname: [0; 32],
             hostname_len: 0,
             username: [0; 32],
             username_len: 0,
-            theme: AccentTheme::Rust,
+            theme: AccentTheme::Sapphire,
             boot_timeout_secs: 5,
+            minimal_preset: false,
             installed_disk_mb: 0,
+            esp_mb: 64,
+            data_part_mb: 0,
         };
         cfg.set_hostname("krab-pc");
         cfg.set_username("vlad");
@@ -114,6 +170,12 @@ impl OsConfig {
                 let k = k.trim();
                 let v = v.trim();
                 match k {
+                    "lang" => cfg.lang = Language::from_str(v),
+                    "tz_offset" => {
+                        if let Some(n) = parse_i32(v) {
+                            cfg.tz_offset_hours = n.clamp(-12, 14) as i8;
+                        }
+                    }
                     "hostname" if !v.is_empty() => cfg.set_hostname(v),
                     "username" if !v.is_empty() => cfg.set_username(v),
                     "theme" => cfg.theme = AccentTheme::from_str(v),
@@ -122,9 +184,20 @@ impl OsConfig {
                             cfg.boot_timeout_secs = n.clamp(1, 30) as u8;
                         }
                     }
+                    "preset" => cfg.minimal_preset = v == "minimal",
                     "disk_mb" => {
                         if let Some(n) = parse_u32(v) {
                             cfg.installed_disk_mb = n;
+                        }
+                    }
+                    "esp_mb" => {
+                        if let Some(n) = parse_u32(v) {
+                            cfg.esp_mb = n;
+                        }
+                    }
+                    "data_mb" => {
+                        if let Some(n) = parse_u32(v) {
+                            cfg.data_part_mb = n;
                         }
                     }
                     _ => {}
@@ -136,8 +209,16 @@ impl OsConfig {
 
     pub fn serialize(&self, out: &mut [u8]) -> usize {
         let mut w = BufWriter::new(out);
-        w.str("# KrabOS configuration (generated by KrabOS Installer)\n");
-        w.str("hostname=");
+        w.str("# KrabOS 0.3 configuration\nlang=");
+        w.str(self.lang.code());
+        w.str("\ntz_offset=");
+        if self.tz_offset_hours < 0 {
+            w.byte(b'-');
+            w.u32((-self.tz_offset_hours) as u32);
+        } else {
+            w.u32(self.tz_offset_hours as u32);
+        }
+        w.str("\nhostname=");
         w.str(self.hostname());
         w.str("\nusername=");
         w.str(self.username());
@@ -145,8 +226,14 @@ impl OsConfig {
         w.str(self.theme.name());
         w.str("\nboot_timeout=");
         w.u32(self.boot_timeout_secs as u32);
+        w.str("\npreset=");
+        w.str(if self.minimal_preset { "minimal" } else { "desktop" });
         w.str("\ndisk_mb=");
         w.u32(self.installed_disk_mb);
+        w.str("\nesp_mb=");
+        w.u32(self.esp_mb);
+        w.str("\ndata_mb=");
+        w.u32(self.data_part_mb);
         w.str("\n");
         w.pos
     }
@@ -178,6 +265,16 @@ pub fn parse_u32(s: &str) -> Option<u32> {
         val = val.checked_mul(10)?.checked_add((b - b'0') as u32)?;
     }
     Some(val)
+}
+
+pub fn parse_i32(s: &str) -> Option<i32> {
+    if let Some(rest) = s.strip_prefix('-') {
+        Some(-(parse_u32(rest)? as i32))
+    } else if let Some(rest) = s.strip_prefix('+') {
+        Some(parse_u32(rest)? as i32)
+    } else {
+        Some(parse_u32(s)? as i32)
+    }
 }
 
 pub struct BufWriter<'a> {
@@ -260,19 +357,28 @@ mod tests {
     #[test]
     fn config_roundtrip() {
         let mut cfg = OsConfig::default_config();
+        cfg.lang = Language::Ru;
+        cfg.tz_offset_hours = 3;
         cfg.set_hostname("my-box");
         cfg.set_username("sergey");
-        cfg.theme = AccentTheme::Cyan;
+        cfg.theme = AccentTheme::Sapphire;
         cfg.boot_timeout_secs = 8;
+        cfg.minimal_preset = true;
         cfg.installed_disk_mb = 256;
-        let mut buf = [0u8; 256];
+        cfg.esp_mb = 64;
+        cfg.data_part_mb = 128;
+        let mut buf = [0u8; 320];
         let len = cfg.serialize(&mut buf);
         let text = core::str::from_utf8(&buf[..len]).unwrap();
         let parsed = OsConfig::parse(text);
+        assert_eq!(parsed.lang, Language::Ru);
+        assert_eq!(parsed.tz_offset_hours, 3);
         assert_eq!(parsed.hostname(), "my-box");
         assert_eq!(parsed.username(), "sergey");
-        assert_eq!(parsed.theme.name(), "cyan");
+        assert_eq!(parsed.theme, AccentTheme::Sapphire);
         assert_eq!(parsed.boot_timeout_secs, 8);
-        assert_eq!(parsed.installed_disk_mb, 256);
+        assert!(parsed.minimal_preset);
+        assert_eq!(parsed.esp_mb, 64);
+        assert_eq!(parsed.data_part_mb, 128);
     }
 }

@@ -657,6 +657,24 @@ fn scancode_to_ascii(sc: u8, shift: bool, caps: bool) -> Option<u8> {
     Some(if upper { base.1 } else { base.0 })
 }
 
+/// Drain any pending i8042 bytes routing strictly by status bit 5 (AUX_OBF).
+pub fn poll_ps2() {
+    unsafe {
+        for _ in 0..32 {
+            let status = inb(0x64);
+            if (status & 0x01) == 0 {
+                break;
+            }
+            let data = inb(0x60);
+            if (status & 0x20) != 0 {
+                crate::drivers::mouse::handle_byte(data);
+            } else {
+                handle_scancode(data);
+            }
+        }
+    }
+}
+
 #[no_mangle]
 extern "C" fn rust_interrupt_dispatch(frame: &InterruptFrame) {
     match frame.vector {
@@ -665,13 +683,11 @@ extern "C" fn rust_interrupt_dispatch(frame: &InterruptFrame) {
             unsafe { outb(0x20, 0x20) };
         }
         33 => {
-            let sc = unsafe { inb(0x60) };
-            handle_scancode(sc);
+            poll_ps2();
             unsafe { outb(0x20, 0x20) };
         }
         44 => {
-            let b = unsafe { inb(0x60) };
-            crate::drivers::mouse::handle_byte(b);
+            poll_ps2();
             unsafe {
                 outb(0xA0, 0x20);
                 outb(0x20, 0x20);

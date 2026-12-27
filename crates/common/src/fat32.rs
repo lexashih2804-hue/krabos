@@ -454,7 +454,7 @@ fn put_u32(b: &mut [u8], off: usize, v: u32) {
 mod tests {
     use super::*;
     use crate::config::{AccentTheme, OsConfig};
-    use crate::disk::{install_krabos, InstallPayload};
+    use crate::disk::{install_krabos, InstallPayload, InstallPlan};
 
     struct MemDisk(std::vec::Vec<u8>);
     impl BlockDevice for MemDisk {
@@ -481,12 +481,13 @@ mod tests {
         let mut disk = MemDisk(std::vec![0u8; 96 * 1024 * 1024]);
         let mut cfg = OsConfig::default_config();
         cfg.set_hostname("ahci-box");
-        cfg.theme = AccentTheme::Amber;
+        cfg.theme = AccentTheme::Sunset;
         let payload = InstallPayload {
             bootloader_efi: b"MZ_BOOTLOADER_TEST",
             kernel_bin: b"\x7FELF_KERNEL_TEST",
             config: &cfg,
             readme: b"Welcome to KrabOS!",
+            plan: InstallPlan { esp_mb: 94, data_mb: 0, full_verify: true },
         };
         install_krabos(&mut disk, &payload, |_, _| {}).unwrap();
 
