@@ -1,0 +1,7 @@
+{
+  "name": "KrabOS.Exporter",
+  "rootNamespace": "KrabOS.Exporter",
+  "includePlatforms": [],
+  "excludePlatforms": [],
+  "autoReferenced": true
+}

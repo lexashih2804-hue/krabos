@@ -1,0 +1,8 @@
+{
+  "name": "KrabOS.Exporter.Editor",
+  "rootNamespace": "KrabOS.Exporter.Editor",
+  "references": ["KrabOS.Exporter"],
+  "includePlatforms": ["Editor"],
+  "excludePlatforms": [],
+  "autoReferenced": false
+}
