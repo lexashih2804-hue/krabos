@@ -278,7 +278,7 @@ fn draw_boot_menu(
 
     canvas.draw_glass_panel(px, py, cw, ch, 16, 0x0B1122, 185, 0xFFFFFF, 55, true);
     canvas.draw_crab_logo(px + 30, py + 28, 4, accent);
-    canvas.draw_str_bold(px + 96, py + 30, "KrabOS 0.4", 0xFFFFFF, 2, 2);
+    canvas.draw_str_bold(px + 96, py + 30, "KrabOS 0.6", 0xFFFFFF, 2, 2);
     canvas.draw_str(
         px + 96,
         py + 54,
@@ -304,17 +304,17 @@ fn draw_boot_menu(
 
     let items: [&str; 5] = if ru {
         [
-            "Запустить KrabOS 0.4  (Обычный режим)",
-            "Запустить KrabOS 0.4  (Подробный лог)",
-            "Запустить KrabOS 0.4  (Безопасный режим)",
+            "Запустить KrabOS 0.6  (Обычный режим)",
+            "Запустить KrabOS 0.6  (Подробный лог)",
+            "Запустить KrabOS 0.6  (Безопасный режим)",
             "Перезагрузить компьютер",
             "Выключить питание",
         ]
     } else {
         [
-            "Start KrabOS 0.4  (Normal Mode)",
-            "Start KrabOS 0.4  (Verbose Serial)",
-            "Start KrabOS 0.4  (Safe Mode)",
+            "Start KrabOS 0.6  (Normal Mode)",
+            "Start KrabOS 0.6  (Verbose Serial)",
+            "Start KrabOS 0.6  (Safe Mode)",
             "Restart System",
             "Power Off",
         ]
@@ -380,7 +380,7 @@ fn show_error(canvas: &mut Canvas, msg: &str) {
 #[no_mangle]
 pub extern "efiapi" fn efi_main(image_handle: Handle, system_table: *mut SystemTable) -> usize {
     serial_init();
-    serial_write_str("\n[BOOT] KrabOS 0.3 UEFI Bootloader started\n");
+    serial_write_str("\n[BOOT] KrabOS 0.6 UEFI Bootloader started\n");
 
     let st = unsafe { &*system_table };
     let bs = unsafe { &*st.boot_services };
@@ -409,7 +409,9 @@ pub extern "efiapi" fn efi_main(image_handle: Handle, system_table: *mut SystemT
 
     let mut cfg_buf = [0u8; MAX_CFG_BYTES];
     let cfg_len = unsafe {
-        read_file_into(root, "\\OS\\OS.CFG", cfg_buf.as_mut_ptr(), MAX_CFG_BYTES).unwrap_or(0)
+        read_file_into(root, "\\SYSTEM\\OS.CFG", cfg_buf.as_mut_ptr(), MAX_CFG_BYTES)
+            .or_else(|_| read_file_into(root, "\\OS\\OS.CFG", cfg_buf.as_mut_ptr(), MAX_CFG_BYTES))
+            .unwrap_or(0)
     };
     let cfg_str = core::str::from_utf8(&cfg_buf[..cfg_len]).unwrap_or("");
     let cfg = OsConfig::parse(cfg_str);
@@ -428,15 +430,16 @@ pub extern "efiapi" fn efi_main(image_handle: Handle, system_table: *mut SystemT
         loop { unsafe { core::arch::asm!("hlt") }; }
     }
     let kernel_len = match unsafe {
-        read_file_into(root, "\\OS\\KERNEL.BIN", kbuf_pages_addr as *mut u8, MAX_KERNEL_BYTES)
+        read_file_into(root, "\\SYSTEM\\KERNEL.BIN", kbuf_pages_addr as *mut u8, MAX_KERNEL_BYTES)
+            .or_else(|_| read_file_into(root, "\\OS\\KERNEL.BIN", kbuf_pages_addr as *mut u8, MAX_KERNEL_BYTES))
     } {
         Ok(n) if n > 64 => n,
         _ => {
-            show_error(&mut canvas, "Failed to read \\OS\\KERNEL.BIN");
+            show_error(&mut canvas, "Failed to read \\SYSTEM\\KERNEL.BIN");
             loop { unsafe { core::arch::asm!("hlt") }; }
         }
     };
-    serial_write_str("[BOOT] Read \\OS\\KERNEL.BIN OK\n");
+    serial_write_str("[BOOT] Read \\SYSTEM\\KERNEL.BIN OK\n");
 
     cache_wallpaper(&canvas, &cfg);
 

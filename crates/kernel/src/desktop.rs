@@ -1,4 +1,4 @@
-//! KrabOS 0.4 Aurora — Fluent glassmorphism desktop, right-click context menu,
+//! KrabOS 0.6 Aurora — Fluent glassmorphism desktop, right-click context menu,
 //! floating centered dock, 3x3 Start Menu, RU/EN Cyrillic typing, and 9 native apps:
 //! Files (ESP/DATA FAT32), Notepad, Devices, Monitor, Settings, Snake, Calc, Paint, KrabPlay (.KBG).
 
@@ -13,6 +13,7 @@ use common::kbg::{
     KbgGame, ARENA_H, ARENA_W, KIND_COIN, KIND_DECOR, KIND_GOAL, KIND_HAZARD, KIND_PLAYER,
     KIND_SOLID, MAX_ENTITIES,
 };
+use common::toolkit;
 use common::voltgrid::VoltGridPuzzle;
 
 use crate::arch::{self, KeyEvent, TICKS};
@@ -34,7 +35,9 @@ const PAINT_W: usize = 152;
 const PAINT_H: usize = 96;
 static mut PAINT_BUF: [u32; PAINT_W * PAINT_H] = [0x090E1C; PAINT_W * PAINT_H];
 
-const NUM_APPS: usize = 10;
+const NUM_APPS: usize = 12;
+const TOOLS_COUNT: usize = 9;
+const TERM_PROMPT: &str = "krab> ";
 const APP_FILES: usize = 0;
 const APP_NOTES: usize = 1;
 const APP_DEVICES: usize = 2;
@@ -45,6 +48,8 @@ const APP_CALC: usize = 6;
 const APP_PAINT: usize = 7;
 const APP_PLAY: usize = 8;
 const APP_VOLT: usize = 9;
+const APP_TOOLS: usize = 10;
+const APP_TERM: usize = 11;
 
 const C_OK: u32 = 0x34D399;
 const C_ERR: u32 = 0xF87171;
@@ -153,6 +158,31 @@ pub struct Desktop<'a> {
 
     // Native VoltGrid wire puzzle (ported from D:\voltgrid\код\...\MiniGame.cs)
     vg_puzzle: VoltGridPuzzle,
+
+    // KrabTools utilities (11th app)
+    tools_tab: usize,
+    tools_input: [u8; 64],
+    tools_input_len: usize,
+    tools_output: [u8; 128],
+    tools_output_len: usize,
+    tools_status: &'static str,
+    tools_cal_y: i32,
+    tools_cal_m: u8,
+    sw_running: bool,
+    sw_start: u64,
+    sw_elapsed: u64,
+    tools_sw_tick: u64,
+    tools_rng: u64,
+
+    // KrabShell terminal (12th app)
+    term_buf: [u8; 2048],
+    term_len: usize,
+    term_in: [u8; 64],
+    term_in_len: usize,
+    term_hist: [[u8; 64]; 8],
+    term_hist_len: [u8; 8],
+    term_hist_count: usize,
+    term_hist_sel: usize,
 }
 
 impl<'a> Desktop<'a> {
@@ -193,6 +223,8 @@ impl<'a> Desktop<'a> {
             Window { open: false,    minimized: false, maximized: false, x: 260, y: 104, w: 348, h: 304, rx: 0, ry: 0, rw: 348, rh: 304 }, // Paint
             Window { open: false,    minimized: false, maximized: false, x: 250, y: 100, w: 424, h: 344, rx: 0, ry: 0, rw: 424, rh: 344 }, // KrabPlay
             Window { open: open_def, minimized: false, maximized: false, x: 318, y: 120, w: 364, h: 368, rx: 0, ry: 0, rw: 364, rh: 368 }, // VoltGrid
+            Window { open: false,    minimized: false, maximized: false, x: 240, y: 60,  w: 500, h: 456, rx: 0, ry: 0, rw: 500, rh: 456 }, // KrabTools
+            Window { open: false,    minimized: false, maximized: false, x: 170, y: 64,  w: 560, h: 430, rx: 0, ry: 0, rw: 560, rh: 430 }, // KrabShell
         ];
 
         unsafe {
@@ -215,7 +247,7 @@ impl<'a> Desktop<'a> {
             cpu_brand,
             cpu_brand_len,
             wins,
-            z_order: [APP_NOTES, APP_MONITOR, APP_SETTINGS, APP_SNAKE, APP_CALC, APP_PAINT, APP_PLAY, APP_FILES, APP_DEVICES, APP_VOLT],
+            z_order: [APP_TERM, APP_TOOLS, APP_NOTES, APP_MONITOR, APP_SETTINGS, APP_SNAKE, APP_CALC, APP_PAINT, APP_PLAY, APP_FILES, APP_DEVICES, APP_VOLT],
             dragging: None,
             prev_left: false,
             prev_right: false,
@@ -269,26 +301,65 @@ impl<'a> Desktop<'a> {
             kbg_state: 0,
             kbg_tick: 0,
             vg_puzzle: VoltGridPuzzle::new(0, arch::read_tsc() | 1),
+            tools_tab: 0,
+            tools_input: [0; 64],
+            tools_input_len: 0,
+            tools_output: [0; 128],
+            tools_output_len: 0,
+            tools_status: "",
+            tools_cal_y: {
+                let dt = rtc::read_datetime();
+                dt.year as i32
+            },
+            tools_cal_m: rtc::read_datetime().month,
+            sw_running: false,
+            sw_start: 0,
+            sw_elapsed: 0,
+            tools_sw_tick: 0,
+            tools_rng: arch::read_tsc() | 1,
+            term_buf: [0; 2048],
+            term_len: 0,
+            term_in: [0; 64],
+            term_in_len: 0,
+            term_hist: [[0; 64]; 8],
+            term_hist_len: [0; 8],
+            term_hist_count: 0,
+            term_hist_sel: 0,
         };
         d.rebuild_wallpaper();
         d.reset_kbg();
         d.set_note_target(2, "NOTES.TXT");
         d.set_note_text(if d.cfg.lang == Language::Ru {
-            "Привет, KrabOS 0.4!\nПечатай на RU/EN и жми Сохранить."
+            "Привет, KrabOS 0.6!\nПечатай на RU/EN и жми Сохранить."
         } else {
-            "Welcome to KrabOS 0.4!\nType RU/EN and click Save."
+            "Welcome to KrabOS 0.6!\nType RU/EN and click Save."
         });
         d.reload_dir(2, "/");
         d.reset_snake();
         if let (Some(fs), Some(ref mut disk)) = (d.fat32_esp, &mut d.ahci) {
-            if let Ok(Some(os_dir)) = fs.find_entry(disk, fs.root_cluster, "OS") {
-                d.note_dir_cluster = os_dir.first_cluster;
-                if let Ok(Some(notes)) = fs.find_entry(disk, os_dir.first_cluster, "NOTES.TXT") {
+            // Home folder C:\User (fallback: legacy \OS)
+            let home = match fs.find_entry(disk, fs.root_cluster, "USER") {
+                Ok(Some(dir)) => Some(dir.first_cluster),
+                _ => match fs.find_entry(disk, fs.root_cluster, "OS") {
+                    Ok(Some(dir)) => Some(dir.first_cluster),
+                    _ => None,
+                },
+            };
+            if let Some(hc) = home {
+                d.note_dir_cluster = hc;
+                if let Ok(Some(notes)) = fs.find_entry(disk, hc, "NOTES.TXT") {
                     if let Ok(n) = fs.read_file(disk, &notes, &mut d.note_buf) {
                         d.note_len = n;
                     }
                 }
             }
+        }
+        if d.cfg.lang == Language::Ru {
+            d.term_print_line("KrabOS 0.6 Aurora — KrabShell");
+            d.term_print_line("Введи 'help' — список команд.");
+        } else {
+            d.term_print_line("KrabOS 0.6 Aurora — KrabShell");
+            d.term_print_line("Type 'help' for commands.");
         }
         d
     }
@@ -315,6 +386,8 @@ impl<'a> Desktop<'a> {
             (Language::Ru, APP_CALC) => "Калькулятор",
             (Language::Ru, APP_PAINT) => "Рисовалка",
             (Language::Ru, APP_PLAY) => "KrabPlay (.KBG)",
+            (Language::Ru, APP_TOOLS) => "KrabTools: утилиты",
+            (Language::Ru, APP_TERM) => "KrabShell: терминал",
             (Language::Ru, _) => "VoltGrid: Провода",
             (Language::En, APP_FILES) => "Files (GPT/FAT32)",
             (Language::En, APP_NOTES) => "Notepad (RU/EN)",
@@ -325,6 +398,8 @@ impl<'a> Desktop<'a> {
             (Language::En, APP_CALC) => "Calculator",
             (Language::En, APP_PAINT) => "Paint",
             (Language::En, APP_PLAY) => "KrabPlay (.KBG)",
+            (Language::En, APP_TOOLS) => "KrabTools: Utilities",
+            (Language::En, APP_TERM) => "KrabShell: Terminal",
             (Language::En, _) => "VoltGrid: Wires",
         }
     }
@@ -340,6 +415,8 @@ impl<'a> Desktop<'a> {
             (Language::Ru, APP_CALC) => "Кальк.",
             (Language::Ru, APP_PAINT) => "Paint",
             (Language::Ru, APP_PLAY) => "Игры",
+            (Language::Ru, APP_TOOLS) => "Тулки",
+            (Language::Ru, APP_TERM) => "Терминал",
             (Language::Ru, _) => "VoltGrid",
             (Language::En, APP_FILES) => "Files",
             (Language::En, APP_NOTES) => "Notes",
@@ -350,6 +427,8 @@ impl<'a> Desktop<'a> {
             (Language::En, APP_CALC) => "Calc",
             (Language::En, APP_PAINT) => "Paint",
             (Language::En, APP_PLAY) => "KrabPlay",
+            (Language::En, APP_TOOLS) => "Tools",
+            (Language::En, APP_TERM) => "Terminal",
             (Language::En, _) => "VoltGrid",
         }
     }
@@ -365,6 +444,8 @@ impl<'a> Desktop<'a> {
             APP_CALC => 0x60A5FA,
             APP_PAINT => 0xF472B6,
             APP_PLAY => 0x2DD4BF,
+            APP_TOOLS => 0xF97316,
+            APP_TERM => 0x22C55E,
             _ => 0x5EE0FF,
         }
     }
@@ -573,7 +654,7 @@ impl<'a> Desktop<'a> {
         if now.wrapping_sub(self.last_blink) >= 50 {
             self.last_blink = now;
             self.cursor_on = !self.cursor_on;
-            if self.top_window() == Some(APP_NOTES) {
+            if self.top_window() == Some(APP_NOTES) || self.top_window() == Some(APP_TOOLS) || self.top_window() == Some(APP_TERM) {
                 self.dirty = true;
             }
         }
@@ -595,6 +676,13 @@ impl<'a> Desktop<'a> {
                 self.dirty = true;
             }
         }
+        // KrabTools stopwatch redraw (~50 Hz)
+        if self.wins[APP_TOOLS].open && !self.wins[APP_TOOLS].minimized && self.top_window() == Some(APP_TOOLS) && self.tools_tab == 1 && self.sw_running {
+            if now.wrapping_sub(self.tools_sw_tick) >= 2 {
+                self.tools_sw_tick = now;
+                self.dirty = true;
+            }
+        }
         if self.dirty {
             self.render();
             self.dirty = false;
@@ -610,6 +698,23 @@ impl<'a> Desktop<'a> {
         }
         let top = self.top_window();
         if let KeyEvent::Char(c) = ev {
+            if top == Some(APP_TERM) && (0x20..=0x7E).contains(&c) {
+                if self.term_in_len < self.term_in.len() {
+                    self.term_in[self.term_in_len] = c;
+                    self.term_in_len += 1;
+                    self.term_hist_sel = 0;
+                    self.dirty = true;
+                }
+                return;
+            }
+            if top == Some(APP_TOOLS) && (2..=6).contains(&self.tools_tab) && (0x20..=0x7E).contains(&c) {
+                if self.tools_input_len < self.tools_input.len() {
+                    self.tools_input[self.tools_input_len] = c;
+                    self.tools_input_len += 1;
+                    self.dirty = true;
+                }
+                return;
+            }
             if top == Some(APP_NOTES) && (0x20..=0x7E).contains(&c) {
                 let ch = if self.cfg.lang == Language::Ru { map_ru(c) } else { c as char };
                 self.push_note_char(ch);
@@ -666,6 +771,29 @@ impl<'a> Desktop<'a> {
                 self.dirty = true;
             }
             KeyEvent::Down if top == Some(APP_PLAY) && self.kbg_game.mode == 0 => { self.kbg_py += 8; self.dirty = true; }
+            KeyEvent::Backspace if top == Some(APP_TOOLS) => {
+                if self.tools_input_len > 0 && (2..=6).contains(&self.tools_tab) {
+                    self.tools_input_len -= 1;
+                    self.dirty = true;
+                }
+            }
+            KeyEvent::Enter if top == Some(APP_TOOLS) => {
+                match self.tools_tab {
+                    2 => self.tools_text_action(4),
+                    3 => self.tools_b64(true),
+                    _ => {}
+                }
+            }
+            KeyEvent::Backspace if top == Some(APP_TERM) => {
+                if self.term_in_len > 0 {
+                    self.term_in_len -= 1;
+                    self.term_hist_sel = 0;
+                    self.dirty = true;
+                }
+            }
+            KeyEvent::Enter if top == Some(APP_TERM) => self.term_exec(),
+            KeyEvent::Up if top == Some(APP_TERM) => self.term_hist_nav(true),
+            KeyEvent::Down if top == Some(APP_TERM) => self.term_hist_nav(false),
             _ => {}
         }
     }
@@ -755,7 +883,7 @@ impl<'a> Desktop<'a> {
             let w = self.canvas.width() as i32;
             let h = self.canvas.height() as i32;
             self.ctx_x = ms.x.clamp(8, (w - 208).max(8));
-            self.ctx_y = ms.y.clamp(8, (h - 280).max(8));
+            self.ctx_y = ms.y.clamp(8, (h - 292).max(8));
             self.ctx_open = true;
             self.start_open = false;
             self.dirty = true;
@@ -772,18 +900,20 @@ impl<'a> Desktop<'a> {
         // 0. Context menu click
         if self.ctx_open {
             let mw = 200i32;
-            let mh = 8 * 26 + 16;
+            let mh = 10 * 26 + 16;
             if x >= self.ctx_x && x < self.ctx_x + mw && y >= self.ctx_y && y < self.ctx_y + mh {
-                let idx = ((y - self.ctx_y - 8) / 26).clamp(0, 7) as usize;
+                let idx = ((y - self.ctx_y - 8) / 26).clamp(0, 9) as usize;
                 self.ctx_open = false;
                 match idx {
                     0 => { self.set_note_target(self.note_dir_cluster, "NEW.TXT"); self.set_note_text(""); self.focus_window(APP_NOTES); }
                     1 => self.focus_window(APP_FILES),
-                    2 => self.focus_window(APP_CALC),
-                    3 => self.focus_window(APP_PAINT),
-                    4 => self.focus_window(APP_VOLT),
-                    5 => { self.cfg.theme = self.cfg.theme.next(); self.rebuild_wallpaper(); }
-                    6 => self.cfg.lang = self.cfg.lang.toggle(),
+                    2 => self.focus_window(APP_TERM),
+                    3 => self.focus_window(APP_CALC),
+                    4 => self.focus_window(APP_PAINT),
+                    5 => self.focus_window(APP_VOLT),
+                    6 => self.focus_window(APP_TOOLS),
+                    7 => { self.cfg.theme = self.cfg.theme.next(); self.rebuild_wallpaper(); }
+                    8 => self.cfg.lang = self.cfg.lang.toggle(),
                     _ => self.focus_window(APP_SETTINGS),
                 }
                 self.dirty = true;
@@ -827,23 +957,26 @@ impl<'a> Desktop<'a> {
             return;
         }
 
-        // 2. Start Menu (3x3 grid)
+        // 2. Start Menu (3x4 grid)
         if self.start_open {
             let mw = 420usize;
-            let mh = 368usize;
+            let mh = 440usize;
             let mx = self.canvas.width().saturating_sub(mw) / 2;
             let my = dy.saturating_sub(mh + 12);
             if x >= mx as i32 && x < (mx + mw) as i32 && y >= my as i32 && y < (my + mh) as i32 {
                 let rx = x - mx as i32;
                 let ry = y - my as i32;
-                if ry >= 58 && ry <= 300 {
+                if ry >= 58 && ry <= 370 {
                     let col = ((rx - 22) / 128).clamp(0, 2) as usize;
-                    let row = ((ry - 58) / 80).clamp(0, 2) as usize;
-                    self.focus_window(row * 3 + col);
+                    let row = ((ry - 58) / 80).clamp(0, 3) as usize;
+                    let id = row * 3 + col;
+                    if id < NUM_APPS {
+                        self.focus_window(id);
+                    }
                     self.start_open = false;
                     return;
                 }
-                if ry >= 316 && ry <= 354 {
+                if ry >= 390 && ry <= 420 {
                     if rx >= 236 && rx <= 316 { arch::reboot(); }
                     if rx >= 324 && rx <= 400 { arch::halt_forever(); }
                 }
@@ -872,10 +1005,11 @@ impl<'a> Desktop<'a> {
             }
         }
 
-        // 4. Desktop icons (left column)
+        // 4. Desktop icons (left column; 8th slot is KrabTools)
         if x >= 16 && x <= 96 {
-            for id in 0..NUM_APPS.min(7) {
-                let iy = 20 + id as i32 * 82;
+            for slot in 0..8usize {
+                let id = if slot == 7 { APP_TOOLS } else { slot };
+                let iy = 20 + slot as i32 * 82;
                 if y >= iy && y <= iy + 68 {
                     self.focus_window(id);
                     return;
@@ -918,6 +1052,18 @@ impl<'a> Desktop<'a> {
                                         self.focus_window(APP_PLAY);
                                     }
                                 }
+                            }
+                        } else if ns.ends_with(".ELF") {
+                            let ebuf = crate::linux::file_buf_mut();
+                            let read_n = if let (Some(fs), Some(ref mut disk)) = (self.active_fs(), &mut self.ahci) {
+                                fs.read_file(disk, &e, ebuf).ok()
+                            } else {
+                                None
+                            };
+                            if let Some(n) = read_n {
+                                let slice = &crate::linux::file_buf_mut()[..n];
+                                self.exec_linux_bytes(slice, ns);
+                                self.focus_window(APP_TERM);
                             }
                         } else if let (Some(fs), Some(ref mut disk)) = (self.active_fs(), &mut self.ahci) {
                             if let Ok(n) = fs.read_file(disk, &e, &mut self.note_buf) {
@@ -1028,6 +1174,63 @@ impl<'a> Desktop<'a> {
                     }
                 }
             }
+            APP_TOOLS => {
+                let lx = rx - 4;
+                // 3x3 tool tabs
+                if ry >= 4 && ry < 4 + 3 * 26 && lx >= 8 && lx < 8 + 3 * 160 {
+                    let col = ((lx - 8) / 160).clamp(0, 2) as usize;
+                    let row = ((ry - 4) / 26).clamp(0, 2) as usize;
+                    let idx = row * 3 + col;
+                    if idx < TOOLS_COUNT {
+                        self.tools_tab = idx;
+                        self.tools_output_len = 0;
+                        self.tools_status = "";
+                        self.dirty = true;
+                    }
+                    return;
+                }
+                // Calendar prev / next month
+                if self.tools_tab == 0 && ry >= 88 && ry < 114 {
+                    if lx >= 8 && lx < 44 { self.tools_cal_shift(-1); return; }
+                    if lx >= 448 && lx < 484 { self.tools_cal_shift(1); return; }
+                }
+                // Stopwatch Start/Stop + Reset
+                if self.tools_tab == 1 && ry >= 200 && ry < 232 {
+                    if lx >= 8 && lx < 128 {
+                        let now = TICKS.load(Ordering::Relaxed);
+                        if self.sw_running {
+                            self.sw_elapsed = self.sw_elapsed.wrapping_add(now.wrapping_sub(self.sw_start));
+                            self.sw_running = false;
+                        } else {
+                            self.sw_start = now;
+                            self.sw_running = true;
+                            self.tools_sw_tick = now;
+                        }
+                        self.dirty = true;
+                        return;
+                    }
+                    if lx >= 136 && lx < 240 {
+                        self.sw_running = false;
+                        self.sw_elapsed = 0;
+                        self.dirty = true;
+                        return;
+                    }
+                }
+                // Per-tab action buttons (row at y=124..152)
+                let n_buttons = match self.tools_tab { 2 => 5, 3 => 2, 7 => 4, 8 => 3, _ => 0 };
+                if n_buttons > 0 && ry >= 124 && ry < 152 && lx >= 8 && lx < 488 {
+                    let stride = (480 / n_buttons) as i32;
+                    let i = ((lx - 8) / stride) as usize;
+                    if i < n_buttons && (lx - 8) % stride < stride - 4 {
+                        match self.tools_tab {
+                            2 => self.tools_text_action(i),
+                            3 => self.tools_b64(i == 0),
+                            7 => self.tools_roll(i),
+                            _ => self.tools_password(i),
+                        }
+                    }
+                }
+            }
             _ => {}
         }
     }
@@ -1081,12 +1284,20 @@ impl<'a> Desktop<'a> {
         let Some(ref mut disk) = self.ahci else { self.settings_status = "No AHCI"; return; };
         let mut buf = [0u8; 512];
         let len = self.cfg.serialize(&mut buf);
-        match fs.find_entry(disk, fs.root_cluster, "OS") {
-            Ok(Some(os_dir)) => match fs.write_file(disk, os_dir.first_cluster, "OS.CFG", &buf[..len]) {
-                Ok(()) => self.settings_status = if self.cfg.lang == Language::Ru { "✓ Сохранено в OS.CFG" } else { "✓ Saved OS.CFG" },
+        // Config lives in C:\System\OS.CFG (fallback: legacy \OS)
+        let sys_dir = match fs.find_entry(disk, fs.root_cluster, "SYSTEM") {
+            Ok(Some(dir)) => Some(dir.first_cluster),
+            _ => match fs.find_entry(disk, fs.root_cluster, "OS") {
+                Ok(Some(dir)) => Some(dir.first_cluster),
+                _ => None,
+            },
+        };
+        match sys_dir {
+            Some(c) => match fs.write_file(disk, c, "OS.CFG", &buf[..len]) {
+                Ok(()) => self.settings_status = if self.cfg.lang == Language::Ru { "✓ Сохранено в System/OS.CFG" } else { "✓ Saved System/OS.CFG" },
                 Err(e) => self.settings_status = e,
             },
-            _ => self.settings_status = "\\OS missing",
+            None => self.settings_status = "\\SYSTEM missing",
         }
         self.dirty = true;
     }
@@ -1107,11 +1318,12 @@ impl<'a> Desktop<'a> {
         }
 
         self.canvas.draw_crab_logo(w.saturating_sub(112), 26, 5, 0xFFFFFF);
-        self.canvas.draw_str(w.saturating_sub(124), 76, "KrabOS 0.4", 0xCBD5E1, None, 1, 1);
+        self.canvas.draw_str(w.saturating_sub(124), 76, "KrabOS 0.6", 0xCBD5E1, None, 1, 1);
 
-        // Left column desktop icons (first 7; all 9 in Dock & Start Menu)
-        for id in 0..NUM_APPS.min(7) {
-            let iy = 20 + id * 82;
+        // Left column desktop icons (8 slots; all apps in Dock & Start Menu)
+        for slot in 0..8usize {
+            let id = if slot == 7 { APP_TOOLS } else { slot };
+            let iy = 20 + slot * 82;
             let hover = ms.x >= 16 && ms.x <= 96 && ms.y >= iy as i32 && ms.y <= (iy + 68) as i32;
             self.draw_desktop_icon(20, iy, id, hover);
         }
@@ -1166,11 +1378,18 @@ impl<'a> Desktop<'a> {
         if dt.sec < 10 { tw.byte(b'0'); } tw.u32(dt.sec as u32);
         let time_s = core::str::from_utf8(&tw.buf[..tw.pos]).unwrap_or("00:00");
 
-        let mut dbuf = [0u8; 16];
+        let mut dbuf = [0u8; 24];
         let mut dwb = BufWriter::new(&mut dbuf);
         if dt.day < 10 { dwb.byte(b'0'); } dwb.u32(dt.day as u32); dwb.byte(b'.');
         if dt.month < 10 { dwb.byte(b'0'); } dwb.u32(dt.month as u32); dwb.byte(b'.');
         dwb.u32(dt.year as u32);
+        let wd = common::toolkit::weekday(dt.year as i32, dt.month, dt.day);
+        dwb.byte(b' ');
+        dwb.str(if self.cfg.lang == Language::Ru {
+            common::toolkit::weekday_name_ru(wd)
+        } else {
+            common::toolkit::weekday_name_en(wd)
+        });
         let date_s = core::str::from_utf8(&dwb.buf[..dwb.pos]).unwrap_or("01.01.2026");
 
         self.canvas.draw_str_bold(dx + dw - 128, dy + 13, time_s, 0xFFFFFF, 1, 1);
@@ -1188,12 +1407,12 @@ impl<'a> Desktop<'a> {
     fn draw_context_menu(&mut self, accent: u32, mx: i32, my: i32) {
         let x = self.ctx_x as usize;
         let y = self.ctx_y as usize;
-        let items: [&str; 8] = if self.cfg.lang == Language::Ru {
-            ["Новая заметка", "Открыть Файлы", "Калькулятор", "Рисовалка", "VoltGrid (Игра)", "Сменить тему", "Язык: RU ↔ EN", "Настройки"]
+        let items: [&str; 10] = if self.cfg.lang == Language::Ru {
+            ["Новая заметка", "Открыть Файлы", "Терминал KrabShell", "Калькулятор", "Рисовалка", "VoltGrid (Игра)", "KrabTools", "Сменить тему", "Язык: RU ↔ EN", "Настройки"]
         } else {
-            ["New Note", "Open Files", "Calculator", "Paint", "VoltGrid (Game)", "Next Theme", "Language: EN ↔ RU", "Settings"]
+            ["New Note", "Open Files", "KrabShell Terminal", "Calculator", "Paint", "VoltGrid (Game)", "KrabTools", "Next Theme", "Language: EN ↔ RU", "Settings"]
         };
-        self.canvas.draw_glass_panel(x, y, 200, 8 * 26 + 16, 12, 0x0B1224, 224, 0xFFFFFF, 64, true);
+        self.canvas.draw_glass_panel(x, y, 200, 10 * 26 + 16, 12, 0x0B1224, 224, 0xFFFFFF, 64, true);
         for (i, lbl) in items.iter().enumerate() {
             let iy = y + 8 + i * 26;
             if mx >= x as i32 && mx < (x + 200) as i32 && my >= iy as i32 && my < (iy + 24) as i32 {
@@ -1205,7 +1424,7 @@ impl<'a> Desktop<'a> {
 
     fn draw_start_menu(&mut self, dock_y: usize, accent: u32) {
         let mw = 420usize;
-        let mh = 368usize;
+        let mh = 440usize;
         let mx = self.canvas.width().saturating_sub(mw) / 2;
         let my = dock_y.saturating_sub(mh + 12);
 
@@ -1218,7 +1437,7 @@ impl<'a> Desktop<'a> {
         self.canvas.draw_str_bold(mx + 24, my + 20, core::str::from_utf8(&gw.buf[..gw.pos]).unwrap_or(""), 0xFFFFFF, 1, 2);
         self.canvas.fill_rect_alpha(mx + 22, my + 46, mw - 44, 1, 0xFFFFFF, 32);
 
-        for id in 0..9 {
+        for id in 0..NUM_APPS {
             let col = id % 3;
             let row = id / 3;
             let tx = mx + 22 + col * 128;
@@ -1233,13 +1452,13 @@ impl<'a> Desktop<'a> {
             self.canvas.draw_str(lx, ty + 50, lbl, C_TEXT, None, 1, 1);
         }
 
-        self.canvas.fill_rect_alpha(mx + 22, my + 308, mw - 44, 1, 0xFFFFFF, 32);
-        self.canvas.fill_circle(mx + 38, my + 336, 12, accent);
-        self.canvas.draw_str_bold(mx + 58, my + 332, self.cfg.username(), 0xFFFFFF, 1, 1);
-        self.canvas.fill_rounded_rect_alpha(mx + 236, my + 320, 80, 30, 10, C_WARN, 42);
-        self.canvas.draw_str(mx + 250, my + 331, self.t("Reboot", "Рестарт"), C_WARN, None, 1, 1);
-        self.canvas.fill_rounded_rect_alpha(mx + 324, my + 320, 76, 30, 10, C_ERR, 42);
-        self.canvas.draw_str(mx + 344, my + 331, self.t("Off", "Выкл"), C_ERR, None, 1, 1);
+        self.canvas.fill_rect_alpha(mx + 22, my + 378, mw - 44, 1, 0xFFFFFF, 32);
+        self.canvas.fill_circle(mx + 38, my + 408, 12, accent);
+        self.canvas.draw_str_bold(mx + 58, my + 404, self.cfg.username(), 0xFFFFFF, 1, 1);
+        self.canvas.fill_rounded_rect_alpha(mx + 236, my + 392, 80, 30, 10, C_WARN, 42);
+        self.canvas.draw_str(mx + 250, my + 403, self.t("Reboot", "Рестарт"), C_WARN, None, 1, 1);
+        self.canvas.fill_rounded_rect_alpha(mx + 324, my + 392, 76, 30, 10, C_ERR, 42);
+        self.canvas.draw_str(mx + 344, my + 403, self.t("Off", "Выкл"), C_ERR, None, 1, 1);
     }
 
     fn draw_mini_icon(&mut self, x: usize, y: usize, id: usize, color: u32) {
@@ -1289,6 +1508,17 @@ impl<'a> Desktop<'a> {
                 self.canvas.fill_rect(x + 4, y + 9, 6, 2, 0x090D16);
                 self.canvas.fill_rect(x + 6, y + 7, 2, 6, 0x090D16);
                 self.canvas.fill_circle(x + 15, y + 10, 2, 0xFFFFFF);
+            }
+            APP_TOOLS => {
+                self.canvas.fill_rounded_rect(x + 5, y + 1, 10, 5, 2, color);
+                self.canvas.fill_rounded_rect(x + 1, y + 5, 18, 13, 4, color);
+                self.canvas.fill_rect(x + 4, y + 10, 12, 2, 0x0B1224);
+                self.canvas.fill_rect(x + 9, y + 8, 2, 6, 0x0B1224);
+            }
+            APP_TERM => {
+                self.canvas.fill_rounded_rect(x, y + 1, 20, 17, 4, 0x0A0F1F);
+                self.canvas.stroke_rounded_rect_alpha(x, y + 1, 20, 17, 4, color, 220);
+                self.canvas.draw_str(x + 3, y + 5, ">_", color, None, 1, 1);
             }
             _ => {
                 self.canvas.fill_rounded_rect(x + 1, y + 1, 18, 16, 4, 0x10141E);
@@ -1345,6 +1575,8 @@ impl<'a> Desktop<'a> {
             APP_PAINT => self.draw_app_paint(cx, cy, accent),
             APP_PLAY => self.draw_app_play(cx, cy, accent),
             APP_VOLT => self.draw_app_voltgrid(cx, cy),
+            APP_TOOLS => self.draw_app_tools(cx, cy, cw, accent),
+            APP_TERM => self.draw_app_term(cx, cy, cw, accent),
             _ => {}
         }
     }
@@ -1378,10 +1610,11 @@ impl<'a> Desktop<'a> {
                 self.canvas.fill_rounded_rect_alpha(x + 12, ry, w - 24, 22, 6, 0xFFFFFF, 12);
             }
             let is_kbg = e.name_str().ends_with(".KBG");
+            let is_elf = e.name_str().ends_with(".ELF");
             let mut rw = BufWriter::new(&mut rbuf);
-            rw.str(if e.is_dir { "▸ " } else if is_kbg { "* " } else { "• " });
+            rw.str(if e.is_dir { "▸ " } else if is_kbg { "* " } else if is_elf { "> " } else { "• " });
             rw.str(e.name_str());
-            self.canvas.draw_str(x + 20, ry + 7, core::str::from_utf8(&rw.buf[..rw.pos]).unwrap_or(""), if e.is_dir { 0x38BDF8 } else if is_kbg { 0x2DD4BF } else { C_TEXT }, None, 1, 1);
+            self.canvas.draw_str(x + 20, ry + 7, core::str::from_utf8(&rw.buf[..rw.pos]).unwrap_or(""), if e.is_dir { 0x38BDF8 } else if is_kbg { 0x2DD4BF } else if is_elf { 0xA78BFA } else { C_TEXT }, None, 1, 1);
             if !e.is_dir {
                 let mut sb = [0u8; 16];
                 let mut sw = BufWriter::new(&mut sb);
@@ -1692,13 +1925,20 @@ impl<'a> Desktop<'a> {
         }
 
         self.canvas.fill_rounded_rect_alpha(x + 20, y + 174, 220, 36, 11, accent, 215);
-        self.canvas.draw_str_bold(x + 44, y + 188, self.t("Save (OS.CFG)", "Сохранить (OS.CFG)"), 0x090D16, 1, 1);
+        self.canvas.draw_str_bold(x + 44, y + 188, self.t("Save (System/OS.CFG)", "Сохранить (System/OS.CFG)"), 0x090D16, 1, 1);
         self.canvas.draw_str(x + 20, y + 220, self.settings_status, C_OK, None, 1, 1);
 
         let mut pbuf = [0u8; 64];
         let mut pw = BufWriter::new(&mut pbuf);
-        pw.str("GPT ESP: "); pw.u32(self.cfg.esp_mb); pw.str(" MiB");
-        if self.cfg.data_part_mb > 0 { pw.str("  •  DATA: "); pw.u32(self.cfg.data_part_mb); pw.str(" MiB"); }
+        if self.cfg.partition_count > 0 {
+            pw.str("GPT "); pw.u32(self.cfg.partition_count); pw.str(" parts: ESP "); pw.u32(self.cfg.esp_mb);
+            if self.cfg.recovery_part_mb > 0 { pw.str(" • REC "); pw.u32(self.cfg.recovery_part_mb); }
+            if self.cfg.data_part_mb > 0 { pw.str(" • DATA "); pw.u32(self.cfg.data_part_mb); }
+            pw.str(" MiB");
+        } else {
+            pw.str("GPT ESP: "); pw.u32(self.cfg.esp_mb); pw.str(" MiB");
+            if self.cfg.data_part_mb > 0 { pw.str("  •  DATA: "); pw.u32(self.cfg.data_part_mb); pw.str(" MiB"); }
+        }
         self.canvas.draw_str(x + 20, y + 238, core::str::from_utf8(&pw.buf[..pw.pos]).unwrap_or(""), C_MUTED, None, 1, 1);
 
         self.canvas.fill_rounded_rect_alpha(x + 20, y + 262, 170, 34, 10, C_WARN, 45);
@@ -1725,6 +1965,1153 @@ impl<'a> Desktop<'a> {
         self.canvas.draw_str_bold(ox, y + 236, core::str::from_utf8(&sw.buf[..sw.pos]).unwrap_or(""), accent, 1, 1);
         self.canvas.fill_rounded_rect_alpha(x + 244, y + 228, 102, 28, 9, accent, 180);
         self.canvas.draw_str_bold(x + 266, y + 238, self.t("Restart", "Заново"), 0x090D16, 1, 1);
+    }
+
+    // ===================== KrabTools (utility suite) =====================
+
+    fn tools_in_copy(&self, buf: &mut [u8; 64]) -> usize {
+        let n = self.tools_input_len.min(64);
+        buf[..n].copy_from_slice(&self.tools_input[..n]);
+        n
+    }
+
+    fn tools_out_set(&mut self, s: &str) {
+        let n = s.len().min(self.tools_output.len());
+        self.tools_output[..n].copy_from_slice(&s.as_bytes()[..n]);
+        self.tools_output_len = n;
+    }
+
+    fn tools_cal_shift(&mut self, delta: i32) {
+        let mut m = self.tools_cal_m as i32 + delta;
+        let mut yy = self.tools_cal_y;
+        while m < 1 { m += 12; yy -= 1; }
+        while m > 12 { m -= 12; yy += 1; }
+        self.tools_cal_m = m as u8;
+        self.tools_cal_y = yy;
+        self.dirty = true;
+    }
+
+    fn tools_text_action(&mut self, action: usize) {
+        let n = self.tools_input_len.min(64);
+        self.tools_status = "";
+        self.tools_output_len = 0;
+        if action < 4 {
+            self.tools_output[..n].copy_from_slice(&self.tools_input[..n]);
+            let slice = &mut self.tools_output[..n];
+            match action {
+                0 => { toolkit::to_upper_ascii(slice); }
+                1 => { toolkit::to_lower_ascii(slice); }
+                2 => { toolkit::rot13(slice); }
+                _ => { toolkit::reverse_ascii(slice); }
+            }
+            self.tools_output_len = n;
+        } else {
+            let mut ib = [0u8; 64];
+            let ln = self.tools_in_copy(&mut ib);
+            let s = core::str::from_utf8(&ib[..ln]).unwrap_or("");
+            let mut buf = [0u8; 80];
+            let bl = {
+                let mut w = BufWriter::new(&mut buf);
+                w.str(if self.cfg.lang == Language::Ru { "символов " } else { "chars " });
+                w.u32(toolkit::utf8_char_count(s) as u32);
+                w.str(if self.cfg.lang == Language::Ru { "  слов " } else { "  words " });
+                w.u32(toolkit::word_count(s) as u32);
+                w.str(if self.cfg.lang == Language::Ru { "  строк " } else { "  lines " });
+                w.u32(toolkit::line_count(s) as u32);
+                w.pos
+            };
+            let s = core::str::from_utf8(&buf[..bl]).unwrap_or("");
+            self.tools_out_set(s);
+        }
+        self.dirty = true;
+    }
+
+    fn tools_b64(&mut self, encode: bool) {
+        let n = self.tools_input_len.min(64);
+        self.tools_status = "";
+        self.tools_output_len = 0;
+        if encode {
+            let w = toolkit::base64_encode(&self.tools_input[..n], &mut self.tools_output);
+            if w == 0 && n > 0 {
+                self.tools_status = "Buffer too small";
+            } else {
+                self.tools_output_len = w;
+            }
+        } else {
+            match toolkit::base64_decode(&self.tools_input[..n], &mut self.tools_output) {
+                Some(w) => self.tools_output_len = w,
+                None => self.tools_status = self.t("Invalid Base64", "Неверный Base64"),
+            }
+        }
+        self.dirty = true;
+    }
+
+    fn tools_roll(&mut self, kind: usize) {
+        let r = toolkit::xorshift64(&mut self.tools_rng);
+        let mut buf = [0u8; 80];
+        let bl = {
+            let mut w = BufWriter::new(&mut buf);
+            match kind {
+                0 => { w.str("d6: "); w.u32((r % 6 + 1) as u32); }
+                1 => { w.str("d20: "); w.u32((r % 20 + 1) as u32); }
+                2 => {
+                    w.str(if r & 1 == 0 {
+                        self.t("Coin: Heads", "Монета: Орёл")
+                    } else {
+                        self.t("Coin: Tails", "Монета: Решка")
+                    });
+                }
+                _ => { w.str("d100: "); w.u32((r % 100 + 1) as u32); }
+            }
+            w.pos
+        };
+        let s = core::str::from_utf8(&buf[..bl]).unwrap_or("");
+        self.tools_status = "";
+        self.tools_out_set(s);
+        self.dirty = true;
+    }
+
+    fn tools_password(&mut self, kind: usize) {
+        const SET: &[u8] = b"ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789!@#%&*";
+        let (len, digits_only) = match kind { 0 => (8usize, false), 1 => (12usize, false), _ => (6usize, true) };
+        let mut tmp = [0u8; 16];
+        for slot in tmp.iter_mut().take(len) {
+            let r = toolkit::xorshift64(&mut self.tools_rng);
+            *slot = if digits_only { b'0' + (r % 10) as u8 } else { SET[(r as usize) % SET.len()] };
+        }
+        let s = core::str::from_utf8(&tmp[..len]).unwrap_or("");
+        self.tools_status = "";
+        self.tools_out_set(s);
+        self.dirty = true;
+    }
+
+    fn draw_app_tools(&mut self, x: usize, y: usize, _w: usize, accent: u32) {
+        const TABS_RU: [&str; TOOLS_COUNT] = [
+            "Календарь", "Секундомер", "Текст", "Base64", "Хеши", "Числа", "Цвет", "Кубики", "Пароли",
+        ];
+        const TABS_EN: [&str; TOOLS_COUNT] = [
+            "Calendar", "Stopwatch", "Text", "Base64", "Hashes", "Numbers", "Color", "Dice", "Passwords",
+        ];
+        let ru = self.cfg.lang == Language::Ru;
+        let tabs = if ru { TABS_RU } else { TABS_EN };
+        for i in 0..TOOLS_COUNT {
+            let col = i % 3;
+            let row = i / 3;
+            let tx = x + 8 + col * 160;
+            let ty = y + 4 + row * 26;
+            let active = i == self.tools_tab;
+            self.canvas.fill_rounded_rect_alpha(tx, ty, 156, 22, 7, if active { accent } else { 0xFFFFFF }, if active { 210 } else { 20 });
+            self.canvas.draw_str(tx + 10, ty + 7, tabs[i], if active { 0x090D16 } else { C_MUTED }, None, 1, 1);
+        }
+        match self.tools_tab {
+            0 => self.draw_tools_calendar(x, y, accent),
+            1 => self.draw_tools_stopwatch(x, y, accent),
+            2 => {
+                self.draw_tools_input(x, y, if ru { "текст..." } else { "text..." }, accent);
+                let b: [&str; 5] = if ru { ["ВЕРХ", "низ", "ROT13", "Реверс", "Статистика"] } else { ["UPPER", "lower", "ROT13", "Reverse", "Stats"] };
+                self.draw_tools_buttons(x, y, accent, &b);
+                self.draw_tools_output(x, y);
+            }
+            3 => {
+                self.draw_tools_input(x, y, if ru { "текст или Base64" } else { "text or Base64" }, accent);
+                let b: [&str; 2] = if ru { ["Кодировать", "Декодировать"] } else { ["Encode", "Decode"] };
+                self.draw_tools_buttons(x, y, accent, &b);
+                self.draw_tools_output(x, y);
+            }
+            4 => {
+                self.draw_tools_input(x, y, if ru { "текст для хеша" } else { "text to hash" }, accent);
+                self.draw_tools_hashes(x, y);
+            }
+            5 => {
+                self.draw_tools_input(x, y, if ru { "десятичное число" } else { "decimal number" }, accent);
+                self.draw_tools_numbers(x, y);
+            }
+            6 => {
+                self.draw_tools_input(x, y, if ru { "цвет RRGGBB" } else { "color RRGGBB" }, accent);
+                self.draw_tools_color(x, y, accent);
+            }
+            7 => {
+                let b: [&str; 4] = if ru { ["d6", "d20", "Монета", "d100"] } else { ["d6", "d20", "Coin", "d100"] };
+                self.draw_tools_buttons(x, y, accent, &b);
+                self.draw_tools_output(x, y);
+            }
+            _ => {
+                let b: [&str; 3] = if ru { ["8 символов", "12 символов", "PIN 6"] } else { ["8 chars", "12 chars", "PIN 6"] };
+                self.draw_tools_buttons(x, y, accent, &b);
+                self.draw_tools_output(x, y);
+            }
+        }
+    }
+
+    fn draw_tools_input(&mut self, x: usize, y: usize, hint: &str, accent: u32) {
+        self.canvas.fill_rounded_rect_alpha(x + 8, y + 88, 480, 26, 8, 0xFFFFFF, 18);
+        self.canvas.stroke_rounded_rect_alpha(x + 8, y + 88, 480, 26, 8, accent, 120);
+        let mut ib = [0u8; 64];
+        let n = self.tools_in_copy(&mut ib);
+        let s = core::str::from_utf8(&ib[..n]).unwrap_or("");
+        if n == 0 {
+            self.canvas.draw_str(x + 18, y + 97, hint, 0x64748B, None, 1, 1);
+        } else {
+            self.canvas.draw_str(x + 18, y + 97, s, 0xF1F5F9, None, 1, 1);
+        }
+        if self.cursor_on {
+            let cx = x + 19 + Canvas::text_width(s, 1);
+            self.canvas.fill_rect(cx, y + 94, 2, 14, accent);
+        }
+    }
+
+    fn draw_tools_buttons(&mut self, x: usize, y: usize, accent: u32, labels: &[&str]) {
+        let n = labels.len().max(1);
+        let stride = 480 / n;
+        for (i, lbl) in labels.iter().enumerate() {
+            let bx = x + 8 + i * stride;
+            self.canvas.fill_rounded_rect_alpha(bx, y + 124, stride - 4, 28, 9, accent, 190);
+            let tw = Canvas::text_width(lbl, 1);
+            self.canvas.draw_str_bold(bx + (stride - 4).saturating_sub(tw) / 2, y + 134, lbl, 0x090D16, 1, 1);
+        }
+    }
+
+    fn draw_tools_output(&mut self, x: usize, y: usize) {
+        let mut ob = [0u8; 128];
+        let n = self.tools_output_len.min(128);
+        ob[..n].copy_from_slice(&self.tools_output[..n]);
+        let mut oy = y + 162;
+        if !self.tools_status.is_empty() {
+            self.canvas.draw_str(x + 16, oy, self.tools_status, C_ERR, None, 1, 1);
+            oy += 20;
+        }
+        if n == 0 {
+            self.canvas.draw_str(x + 16, oy, self.t("Result appears here", "Здесь появится результат"), 0x64748B, None, 1, 1);
+            return;
+        }
+        let mut lines = 0;
+        for chunk in ob[..n].chunks(78) {
+            let line = core::str::from_utf8(chunk).unwrap_or("");
+            self.canvas.fill_rounded_rect_alpha(x + 8, oy - 5, 480, 20, 6, 0x050814, 150);
+            self.canvas.draw_str(x + 16, oy, line, 0x7DD3FC, None, 1, 1);
+            oy += 22;
+            lines += 1;
+            if lines >= 6 { break; }
+        }
+    }
+
+    fn draw_tools_hashes(&mut self, x: usize, y: usize) {
+        let mut ib = [0u8; 64];
+        let n = self.tools_in_copy(&mut ib);
+        let data = &ib[..n];
+        let values: [(&str, u64); 8] = [
+            ("FNV1a-64", toolkit::fnv1a_64(data)),
+            ("FNV1a-32", toolkit::fnv1a_32(data) as u64),
+            ("DJB2", toolkit::djb2_hash(data) as u64),
+            ("Murmur3", toolkit::murmur3_32(data, 0) as u64),
+            ("CRC16", toolkit::crc16_ccitt(data) as u64),
+            ("CRC8", toolkit::crc8(data) as u64),
+            ("Adler32", toolkit::adler32(data) as u64),
+            ("LRC", toolkit::lrc_checksum(data) as u64),
+        ];
+        let mut ly = y + 128;
+        for (name, val) in values {
+            let mut lb = [0u8; 40];
+            let ln = {
+                let mut w = BufWriter::new(&mut lb);
+                w.str(name);
+                w.str("  0x");
+                w.hex64(val, 0);
+                w.pos
+            };
+            self.canvas.fill_rounded_rect_alpha(x + 8, ly - 4, 480, 19, 5, 0x050814, 140);
+            self.canvas.draw_str(x + 14, ly + 1, core::str::from_utf8(&lb[..ln]).unwrap_or(""), C_TEXT, None, 1, 1);
+            ly += 21;
+        }
+        let mut eb = [0u8; 64];
+        let s = core::str::from_utf8(data).unwrap_or("");
+        let el = {
+            let mut w = BufWriter::new(&mut eb);
+            w.str(if self.cfg.lang == Language::Ru { "байт " } else { "bytes " });
+            w.u32(n as u32);
+            w.str("  •  Luhn: ");
+            w.str(if toolkit::luhn_valid(s) { "OK" } else { "-" });
+            w.pos
+        };
+        self.canvas.draw_str(x + 14, ly + 2, core::str::from_utf8(&eb[..el]).unwrap_or(""), C_MUTED, None, 1, 1);
+    }
+
+    fn draw_tools_numbers(&mut self, x: usize, y: usize) {
+        let mut ib = [0u8; 64];
+        let n = self.tools_in_copy(&mut ib);
+        let s = core::str::from_utf8(&ib[..n]).unwrap_or("");
+        let Some(v) = toolkit::parse_u64(toolkit::trim_ascii(s)) else {
+            self.canvas.draw_str(x + 16, y + 130, self.t("Enter a decimal number 0..18446744073709551615", "Введи число 0..18446744073709551615"), C_WARN, None, 1, 1);
+            return;
+        };
+        let mut buf = [0u8; 96];
+        let mut ly = y + 128;
+        // HEX
+        let ln = { let mut w = BufWriter::new(&mut buf); w.str("HEX   0x"); w.hex64(v, 16); w.pos };
+        self.canvas.draw_str(x + 16, ly, core::str::from_utf8(&buf[..ln]).unwrap_or(""), C_TEXT, None, 1, 1);
+        ly += 19;
+        // BIN
+        let ln = {
+            let mut w = BufWriter::new(&mut buf);
+            w.str("BIN   ");
+            let mut started = false;
+            for shift in (0..64).rev() {
+                let bit = ((v >> shift) & 1) as u8;
+                if bit != 0 || started || shift == 0 { started = true; w.byte(b'0' + bit); }
+            }
+            w.pos
+        };
+        self.canvas.draw_str(x + 16, ly, core::str::from_utf8(&buf[..ln]).unwrap_or(""), 0x7DD3FC, None, 1, 1);
+        ly += 19;
+        // SQRT
+        let ln = { let mut w = BufWriter::new(&mut buf); w.str("SQRT  "); w.u64(toolkit::isqrt_u64(v)); w.pos };
+        self.canvas.draw_str(x + 16, ly, core::str::from_utf8(&buf[..ln]).unwrap_or(""), C_TEXT, None, 1, 1);
+        ly += 19;
+        // DIGSUM
+        let ln = { let mut w = BufWriter::new(&mut buf); w.str("DIGSUM  "); w.u32(toolkit::digit_sum(v)); w.pos };
+        self.canvas.draw_str(x + 16, ly, core::str::from_utf8(&buf[..ln]).unwrap_or(""), C_TEXT, None, 1, 1);
+        ly += 19;
+        // PRIME
+        let ln = { let mut w = BufWriter::new(&mut buf); w.str("PRIME  "); w.str(if toolkit::is_prime(v) { "yes" } else { "no" }); w.pos };
+        self.canvas.draw_str(x + 16, ly, core::str::from_utf8(&buf[..ln]).unwrap_or(""), C_TEXT, None, 1, 1);
+        ly += 19;
+        // PALINDROME
+        let ln = { let mut w = BufWriter::new(&mut buf); w.str("PALINDROME  "); w.str(if toolkit::is_palindrome_number(v) { "yes" } else { "no" }); w.pos };
+        self.canvas.draw_str(x + 16, ly, core::str::from_utf8(&buf[..ln]).unwrap_or(""), C_TEXT, None, 1, 1);
+        ly += 19;
+        // FACTORIAL
+        let ln = {
+            let mut w = BufWriter::new(&mut buf);
+            w.str("n!  ");
+            if v <= 20 {
+                match toolkit::factorial(v as u32) { Some(r) => w.u64(r), None => w.str("too big") }
+            } else { w.str("too big"); }
+            w.pos
+        };
+        self.canvas.draw_str(x + 16, ly, core::str::from_utf8(&buf[..ln]).unwrap_or(""), C_TEXT, None, 1, 1);
+        ly += 19;
+        // FIBONACCI
+        let ln = {
+            let mut w = BufWriter::new(&mut buf);
+            w.str("F(n)  ");
+            if v <= 93 {
+                match toolkit::fibonacci(v as u32) { Some(r) => w.u64(r), None => w.str("too big") }
+            } else { w.str("too big"); }
+            w.pos
+        };
+        self.canvas.draw_str(x + 16, ly, core::str::from_utf8(&buf[..ln]).unwrap_or(""), C_TEXT, None, 1, 1);
+    }
+
+    fn draw_tools_color(&mut self, x: usize, y: usize, accent: u32) {
+        let mut ib = [0u8; 64];
+        let n = self.tools_in_copy(&mut ib);
+        let s = core::str::from_utf8(&ib[..n]).unwrap_or("");
+        let s = toolkit::trim_ascii(s);
+        let s = match s.strip_prefix('#') { Some(rest) => rest, None => s };
+        if s.len() != 6 {
+            self.canvas.draw_str(x + 16, y + 130, self.t("Enter HEX color, e.g. FF7B47", "Введи HEX-цвет, напр. FF7B47"), C_WARN, None, 1, 1);
+            return;
+        }
+        let mut rgb = [0u8; 3];
+        if toolkit::hex_to_bytes(s, &mut rgb).is_none() {
+            self.canvas.draw_str(x + 16, y + 130, self.t("Invalid HEX color", "Неверный HEX-цвет"), C_ERR, None, 1, 1);
+            return;
+        }
+        let c = toolkit::pack_rgb(rgb[0], rgb[1], rgb[2]);
+        let swatches: [(u32, &str, &str); 3] = [
+            (c, "Source", "Исходный"),
+            (toolkit::invert_color(c), "Inverted", "Инверсия"),
+            (toolkit::grayscale(c), "Gray", "Серый"),
+        ];
+        for (i, (col, en, ru)) in swatches.iter().enumerate() {
+            let sx = x + 16 + i * 160;
+            self.canvas.fill_rounded_rect_alpha(sx, y + 126, 144, 64, 10, *col, 255);
+            self.canvas.stroke_rounded_rect_alpha(sx, y + 126, 144, 64, 10, 0xFFFFFF, 70);
+            if i == 0 {
+                let tc = toolkit::choose_text_color(*col, 0x0B1224, 0xFFFFFF);
+                self.canvas.draw_str_bold(sx + 48, y + 146, "Aa", tc, 2, 2);
+            }
+            let lbl = self.t(en, ru);
+            let lw = Canvas::text_width(lbl, 1);
+            self.canvas.draw_str(sx + 144usize.saturating_sub(lw) / 2, y + 196, lbl, C_MUTED, None, 1, 1);
+        }
+        let mut buf = [0u8; 80];
+        let mut ly = y + 226;
+        // HEX
+        let mut hx = [0u8; 6];
+        toolkit::bytes_to_hex(&rgb, &mut hx);
+        let ln = { let mut w = BufWriter::new(&mut buf); w.str("HEX  #"); w.str(core::str::from_utf8(&hx).unwrap_or("000000")); w.pos };
+        self.canvas.draw_str(x + 16, ly, core::str::from_utf8(&buf[..ln]).unwrap_or(""), C_TEXT, None, 1, 1);
+        ly += 20;
+        // RGB
+        let ln = { let mut w = BufWriter::new(&mut buf); w.str("RGB  "); w.u32(rgb[0] as u32); w.str(", "); w.u32(rgb[1] as u32); w.str(", "); w.u32(rgb[2] as u32); w.pos };
+        self.canvas.draw_str(x + 16, ly, core::str::from_utf8(&buf[..ln]).unwrap_or(""), C_TEXT, None, 1, 1);
+        ly += 20;
+        // Luminance
+        let lum = toolkit::luminance(c);
+        let ln = { let mut w = BufWriter::new(&mut buf); w.str("LUMINANCE  "); w.u32(lum as u32); w.str(if lum > 128 { "  -> dark text" } else { "  -> light text" }); w.pos };
+        self.canvas.draw_str(x + 16, ly, core::str::from_utf8(&buf[..ln]).unwrap_or(""), C_TEXT, None, 1, 1);
+        ly += 20;
+        // Darken / Lighten previews
+        let dk = toolkit::darken(c, 30);
+        let lt = toolkit::lighten(c, 30);
+        self.canvas.fill_rounded_rect_alpha(x + 16, ly, 120, 30, 8, dk, 255);
+        self.canvas.fill_rounded_rect_alpha(x + 144, ly, 120, 30, 8, lt, 255);
+        self.canvas.draw_str(x + 274, ly + 9, self.t("darken 30%  /  lighten 30%", "темнее 30%  /  светлее 30%"), C_MUTED, None, 1, 1);
+        let _ = accent;
+    }
+
+    fn draw_tools_stopwatch(&mut self, x: usize, y: usize, accent: u32) {
+        let now = TICKS.load(Ordering::Relaxed);
+        let ticks = if self.sw_running { self.sw_elapsed.wrapping_add(now.wrapping_sub(self.sw_start)) } else { self.sw_elapsed };
+        let cs = ticks % 100;
+        let total_s = (ticks / 100) as u32;
+        let mins = total_s / 60;
+        let secs = total_s % 60;
+        let mut buf = [0u8; 20];
+        let ln = {
+            let mut w = BufWriter::new(&mut buf);
+            w.u32(mins);
+            w.byte(b':');
+            if secs < 10 { w.byte(b'0'); }
+            w.u32(secs);
+            w.byte(b'.');
+            if cs < 10 { w.byte(b'0'); }
+            w.u32(cs as u32);
+            w.pos
+        };
+        let s = core::str::from_utf8(&buf[..ln]).unwrap_or("0:00.00");
+        self.canvas.fill_rounded_rect_alpha(x + 40, y + 104, 404, 76, 14, 0x050814, 190);
+        self.canvas.stroke_rounded_rect_alpha(x + 40, y + 104, 404, 76, 14, accent, 140);
+        let tw = Canvas::text_width(s, 4);
+        self.canvas.draw_str_bold(x + 40 + 404usize.saturating_sub(tw) / 2, y + 120, s, 0xFFFFFF, 4, 4);
+
+        // Buttons at local y 200..232
+        let start_lbl = if self.sw_running {
+            self.t("Stop", "Стоп")
+        } else if self.sw_elapsed > 0 {
+            self.t("Resume", "Продолжить")
+        } else {
+            self.t("Start", "Старт")
+        };
+        self.canvas.fill_rounded_rect_alpha(x + 8, y + 200, 120, 32, 9, if self.sw_running { C_ERR } else { C_OK }, 200);
+        let sw = Canvas::text_width(start_lbl, 1);
+        self.canvas.draw_str_bold(x + 8 + 120usize.saturating_sub(sw) / 2, y + 211, start_lbl, 0x090D16, 1, 1);
+        let reset_lbl = self.t("Reset", "Сброс");
+        self.canvas.fill_rounded_rect_alpha(x + 136, y + 200, 104, 32, 9, 0xFFFFFF, 30);
+        let rw = Canvas::text_width(reset_lbl, 1);
+        self.canvas.draw_str_bold(x + 136 + 104usize.saturating_sub(rw) / 2, y + 211, reset_lbl, 0xFFFFFF, 1, 1);
+
+        let state = if self.sw_running { self.t("Running", "Идёт отсчёт") } else { self.t("Paused", "Пауза") };
+        self.canvas.draw_str(x + 8, y + 250, self.t("Precision: 1/100 s (PIT 100 Hz)", "Точность: 1/100 с (PIT 100 Гц)"), C_MUTED, None, 1, 1);
+        self.canvas.draw_str(x + 8, y + 270, state, if self.sw_running { C_OK } else { C_WARN }, None, 1, 1);
+    }
+
+    fn draw_tools_calendar(&mut self, x: usize, y: usize, accent: u32) {
+        let ru = self.cfg.lang == Language::Ru;
+        let (yy, mm) = (self.tools_cal_y, self.tools_cal_m);
+        // Prev / Next buttons
+        self.canvas.fill_rounded_rect_alpha(x + 8, y + 88, 36, 26, 8, 0xFFFFFF, 24);
+        self.canvas.draw_str_bold(x + 21, y + 97, "<", 0xFFFFFF, 1, 1);
+        self.canvas.fill_rounded_rect_alpha(x + 448, y + 88, 36, 26, 8, 0xFFFFFF, 24);
+        self.canvas.draw_str_bold(x + 461, y + 97, ">", 0xFFFFFF, 1, 1);
+        // Title: Month YYYY
+        let mut tb = [0u8; 48];
+        let tl = {
+            let mut w = BufWriter::new(&mut tb);
+            w.str(if ru { toolkit::month_name_ru(mm) } else { toolkit::month_name_en(mm) });
+            w.byte(b' ');
+            w.u32(yy.max(0) as u32);
+            w.pos
+        };
+        let title = core::str::from_utf8(&tb[..tl]).unwrap_or("");
+        let tw = Canvas::text_width(title, 1);
+        self.canvas.draw_str_bold(x + 48 + 400usize.saturating_sub(tw) / 2, y + 97, title, 0xFFFFFF, 1, 1);
+        // Weekday header
+        for col in 0..7usize {
+            let lbl = if ru { toolkit::weekday_name_ru(col as u8) } else { toolkit::weekday_name_en(col as u8) };
+            let lw = Canvas::text_width(lbl, 1);
+            let cx = x + 8 + col * 68 + 64usize.saturating_sub(lw) / 2;
+            self.canvas.draw_str(cx, y + 126, lbl, if col >= 5 { C_WARN } else { C_MUTED }, None, 1, 1);
+        }
+        // Day grid
+        let first = toolkit::weekday(yy, mm, 1) as usize;
+        let days = toolkit::days_in_month(yy, mm) as usize;
+        let dt = rtc::read_datetime();
+        let (ty, tm, td) = (dt.year as i32, dt.month, dt.day as usize);
+        for row in 0..6usize {
+            for col in 0..7usize {
+                let idx = row * 7 + col;
+                if idx < first { continue; }
+                let day = idx - first + 1;
+                if day > days { continue; }
+                let cx = x + 8 + col * 68;
+                let cy = y + 142 + row * 30;
+                let is_today = yy == ty && mm == tm && day == td;
+                let mut db = [0u8; 2];
+                let _ = toolkit::format_u64_padded(day as u64, 2, &mut db);
+                let ds = core::str::from_utf8(&db).unwrap_or("  ");
+                if is_today {
+                    self.canvas.fill_rounded_rect_alpha(cx, cy, 64, 26, 7, accent, 215);
+                    self.canvas.draw_str_bold(cx + 26, cy + 7, ds, 0x090D16, 1, 1);
+                } else {
+                    self.canvas.draw_str(cx + 26, cy + 7, ds, if col >= 5 { C_WARN } else { C_TEXT }, None, 1, 1);
+                }
+            }
+        }
+        // Footer: today's stats
+        let doy = toolkit::day_of_year(dt.year as i32, dt.month, dt.day);
+        let diy = toolkit::days_in_year(dt.year as i32);
+        let wk = toolkit::week_of_year_iso(dt.year as i32, dt.month, dt.day);
+        let mut fb = [0u8; 96];
+        let fl = {
+            let mut w = BufWriter::new(&mut fb);
+            w.str(if ru { "Сегодня: день " } else { "Today: day " });
+            w.u32(doy as u32);
+            w.byte(b'/');
+            w.u32(diy as u32);
+            w.str(if ru { "  •  неделя " } else { "  •  week " });
+            w.u32(wk as u32);
+            w.str("  •  ");
+            w.str(if ru { toolkit::weekday_name_ru(toolkit::weekday(dt.year as i32, dt.month, dt.day)) } else { toolkit::weekday_name_en(toolkit::weekday(dt.year as i32, dt.month, dt.day)) });
+            w.pos
+        };
+        self.canvas.draw_str(x + 16, y + 340, core::str::from_utf8(&fb[..fl]).unwrap_or(""), C_MUTED, None, 1, 1);
+    }
+
+    // ===================== KrabShell terminal =====================
+
+    fn term_in_copy(&self, buf: &mut [u8; 64]) -> usize {
+        let n = self.term_in_len.min(64);
+        buf[..n].copy_from_slice(&self.term_in[..n]);
+        n
+    }
+
+    fn term_print(&mut self, s: &str) {
+        let b = s.as_bytes();
+        if b.len() >= self.term_buf.len() { return; }
+        if self.term_len + b.len() > self.term_buf.len() {
+            let need = self.term_len + b.len() - self.term_buf.len();
+            let mut d = need.min(self.term_len);
+            while d < self.term_len && self.term_buf[d] != b'\n' { d += 1; }
+            if d < self.term_len { d += 1; }
+            let remain = self.term_len - d;
+            self.term_buf.copy_within(d..self.term_len, 0);
+            self.term_len = remain;
+            if self.term_len + b.len() > self.term_buf.len() {
+                let drop = self.term_len + b.len() - self.term_buf.len();
+                self.term_buf.copy_within(drop..self.term_len, 0);
+                self.term_len -= drop;
+            }
+        }
+        self.term_buf[self.term_len..self.term_len + b.len()].copy_from_slice(b);
+        self.term_len += b.len();
+        self.dirty = true;
+    }
+
+    fn term_print_line(&mut self, s: &str) {
+        self.term_print(s);
+        self.term_print("\n");
+    }
+
+    fn term_hist_push(&mut self, cmd: &str) {
+        let n = cmd.len().min(64);
+        if self.term_hist_count < 8 {
+            let idx = self.term_hist_count;
+            self.term_hist[idx][..n].copy_from_slice(&cmd.as_bytes()[..n]);
+            self.term_hist_len[idx] = n as u8;
+            self.term_hist_count += 1;
+        } else {
+            for i in 0..7 {
+                self.term_hist[i] = self.term_hist[i + 1];
+                self.term_hist_len[i] = self.term_hist_len[i + 1];
+            }
+            self.term_hist[7][..n].copy_from_slice(&cmd.as_bytes()[..n]);
+            self.term_hist_len[7] = n as u8;
+        }
+        self.term_hist_sel = 0;
+    }
+
+    fn term_hist_nav(&mut self, up: bool) {
+        if self.term_hist_count == 0 { return; }
+        if up {
+            if self.term_hist_sel < self.term_hist_count { self.term_hist_sel += 1; }
+        } else if self.term_hist_sel > 0 {
+            self.term_hist_sel -= 1;
+        }
+        if self.term_hist_sel == 0 {
+            self.term_in_len = 0;
+        } else {
+            let idx = self.term_hist_count - self.term_hist_sel;
+            let l = (self.term_hist_len[idx] as usize).min(64);
+            self.term_in[..l].copy_from_slice(&self.term_hist[idx][..l]);
+            self.term_in_len = l;
+        }
+        self.dirty = true;
+    }
+
+    fn term_exec(&mut self) {
+        let mut ib = [0u8; 64];
+        let n = self.term_in_copy(&mut ib);
+        let cmd_bytes = {
+            let s = core::str::from_utf8(&ib[..n]).unwrap_or("");
+            toolkit::trim_ascii(s)
+        };
+        let cl = cmd_bytes.len().min(64);
+        let mut cb = [0u8; 64];
+        cb[..cl].copy_from_slice(&cmd_bytes.as_bytes()[..cl]);
+        let cmd = core::str::from_utf8(&cb[..cl]).unwrap_or("");
+        self.term_print(TERM_PROMPT);
+        self.term_print_line(cmd);
+        if !cmd.is_empty() {
+            self.term_hist_push(cmd);
+        }
+        self.term_in_len = 0;
+        self.term_hist_sel = 0;
+        self.term_exec_line(cmd);
+        self.dirty = true;
+    }
+
+    fn term_exec_line(&mut self, line: &str) {
+        if line.is_empty() { return; }
+        let (name, rest) = match line.find(' ') {
+            Some(p) => (&line[..p], toolkit::trim_ascii(&line[p + 1..])),
+            None => (line, ""),
+        };
+        let ru = self.cfg.lang == Language::Ru;
+        let mut nb = [0u8; 96];
+        match name {
+            "help" | "?" => {
+                if ru {
+                    self.term_print_line("Команды: help clear ver whoami hostname date time uptime mem cpu pci");
+                    self.term_print_line("  ls [DIR] cat write echo calc hex bin sqrt prime fib fact");
+                    self.term_print_line("  rot13 reverse hash b64 unb64 dice rand theme lang neofetch");
+                    self.term_print_line("  open <app> note <text> reboot poweroff");
+                    self.term_print_line("Папки C: SYSTEM, PROGRAMFILES, USER. Пример: cat USER/NOTES.TXT");
+                } else {
+                    self.term_print_line("Commands: help clear ver whoami hostname date time uptime mem cpu pci");
+                    self.term_print_line("  ls [DIR] cat write echo calc hex bin sqrt prime fib fact");
+                    self.term_print_line("  rot13 reverse hash b64 unb64 dice rand theme lang neofetch");
+                    self.term_print_line("  open <app> note <text> reboot poweroff");
+                    self.term_print_line("Folders on C: SYSTEM, PROGRAMFILES, USER. Example: cat USER/NOTES.TXT");
+                }
+            }
+            "clear" | "cls" => { self.term_len = 0; }
+            "ver" | "version" | "about" => {
+                self.term_print_line("KrabOS 0.6 Aurora • Rust no_std x86_64 UEFI • KrabShell");
+            }
+            "whoami" => {
+                let u = self.cfg.username();
+                let l = u.len().min(95);
+                nb[..l].copy_from_slice(&u.as_bytes()[..l]);
+                self.term_print_line(core::str::from_utf8(&nb[..l]).unwrap_or(""));
+            }
+            "hostname" => {
+                let u = self.cfg.hostname();
+                let l = u.len().min(95);
+                nb[..l].copy_from_slice(&u.as_bytes()[..l]);
+                self.term_print_line(core::str::from_utf8(&nb[..l]).unwrap_or(""));
+            }
+            "date" => {
+                let dt = rtc::read_datetime();
+                let l = {
+                    let mut w = BufWriter::new(&mut nb);
+                    if dt.day < 10 { w.byte(b'0'); } w.u32(dt.day as u32); w.byte(b'.');
+                    if dt.month < 10 { w.byte(b'0'); } w.u32(dt.month as u32); w.byte(b'.');
+                    w.u32(dt.year as u32); w.byte(b' ');
+                    let wd = toolkit::weekday(dt.year as i32, dt.month, dt.day);
+                    w.str(if ru { toolkit::weekday_name_ru(wd) } else { toolkit::weekday_name_en(wd) });
+                    w.pos
+                };
+                self.term_print_line(core::str::from_utf8(&nb[..l]).unwrap_or(""));
+            }
+            "time" => {
+                let dt = rtc::read_datetime();
+                let l = {
+                    let mut w = BufWriter::new(&mut nb);
+                    if dt.hour < 10 { w.byte(b'0'); } w.u32(dt.hour as u32); w.byte(b':');
+                    if dt.min < 10 { w.byte(b'0'); } w.u32(dt.min as u32); w.byte(b':');
+                    if dt.sec < 10 { w.byte(b'0'); } w.u32(dt.sec as u32);
+                    w.pos
+                };
+                self.term_print_line(core::str::from_utf8(&nb[..l]).unwrap_or(""));
+            }
+            "uptime" => {
+                let t = TICKS.load(Ordering::Relaxed) / 100;
+                let l = {
+                    let mut w = BufWriter::new(&mut nb);
+                    w.str(if ru { "Аптайм: " } else { "Uptime: " });
+                    w.u64(t); w.str("s ("); w.u64(t / 60); w.str("m "); w.u64(t % 60); w.str("s)");
+                    w.pos
+                };
+                self.term_print_line(core::str::from_utf8(&nb[..l]).unwrap_or(""));
+            }
+            "mem" => {
+                let tot = self.info.total_ram_bytes / (1024 * 1024);
+                let useb = self.info.usable_ram_bytes / (1024 * 1024);
+                let l = {
+                    let mut w = BufWriter::new(&mut nb);
+                    w.str("RAM: "); w.u64(tot); w.str(" MiB total, "); w.u64(useb); w.str(" MiB usable");
+                    w.pos
+                };
+                self.term_print_line(core::str::from_utf8(&nb[..l]).unwrap_or(""));
+            }
+            "cpu" => {
+                let mut l = 0usize;
+                for &b in self.cpu_vendor.iter() {
+                    if b != 0 && l < 40 { nb[l] = b; l += 1; }
+                }
+                if l < 94 { nb[l] = b' '; l += 1; }
+                let brand = core::str::from_utf8(&self.cpu_brand[..self.cpu_brand_len.min(48)]).unwrap_or("");
+                let bl = brand.len().min(nb.len() - l);
+                nb[l..l + bl].copy_from_slice(&brand.as_bytes()[..bl]);
+                l += bl;
+                self.term_print_line(core::str::from_utf8(&nb[..l]).unwrap_or(""));
+            }
+            "pci" => {
+                let devs = self.pci_devs;
+                if devs.is_empty() { self.term_print_line("No PCI devices"); }
+                for d in devs {
+                    let l = {
+                        let mut w = BufWriter::new(&mut nb);
+                        w.str("PCI "); w.hex64(d.bus as u64, 2); w.byte(b':'); w.hex64(d.dev as u64, 2); w.byte(b'.'); w.u32(d.func as u32);
+                        w.str("  "); w.hex64(d.vendor_id as u64, 4); w.byte(b':'); w.hex64(d.device_id as u64, 4);
+                        w.str("  class "); w.hex64(d.class_code as u64, 2); w.byte(b'.'); w.hex64(d.subclass as u64, 2);
+                        w.pos
+                    };
+                    self.term_print_line(core::str::from_utf8(&nb[..l]).unwrap_or(""));
+                }
+            }
+            "ls" | "dir" => {
+                let Some(fs) = self.fat32_esp else { self.term_print_line("No FAT32 disk"); return; };
+                let Some(ref mut disk) = self.ahci else { self.term_print_line("No AHCI disk"); return; };
+                let target_c = if rest.is_empty() {
+                    Some(fs.root_cluster)
+                } else {
+                    match fs.find_entry(disk, fs.root_cluster, rest) {
+                        Ok(Some(d)) if d.is_dir => Some(d.first_cluster),
+                        _ => None,
+                    }
+                };
+                let Some(tc) = target_c else {
+                    self.term_print_line("ls: no such directory (try: system, programfiles, user, efi)");
+                    return;
+                };
+                let mut entries = [DirEntry::empty(); 32];
+                match fs.list_dir(disk, tc, &mut entries) {
+                    Ok(cnt) => {
+                        if cnt == 0 { self.term_print_line("(empty)"); }
+                        for i in 0..cnt {
+                            let e = entries[i];
+                            let l = {
+                                let mut w = BufWriter::new(&mut nb);
+                                w.str(if e.is_dir { "/ " } else { "  " });
+                                w.str(e.name_str());
+                                if !e.is_dir { w.str("  "); w.u32(e.size); w.str(" B"); }
+                                w.pos
+                            };
+                            self.term_print_line(core::str::from_utf8(&nb[..l]).unwrap_or(""));
+                        }
+                    }
+                    Err(e) => self.term_print_line(e),
+                }
+            }
+            "cat" | "type" => {
+                if rest.is_empty() { self.term_print_line("usage: cat [DIR/]FILE"); return; }
+                let Some(fs) = self.fat32_esp else { self.term_print_line("No FAT32 disk"); return; };
+                let Some(ref mut disk) = self.ahci else { self.term_print_line("No AHCI disk"); return; };
+                let found = match rest.find('/') {
+                    Some(p) => match fs.find_entry(disk, fs.root_cluster, &rest[..p]) {
+                        Ok(Some(d)) if d.is_dir => fs.find_entry(disk, d.first_cluster, &rest[p + 1..]),
+                        Ok(_) => Ok(None),
+                        Err(e) => Err(e),
+                    },
+                    None => fs.find_entry(disk, fs.root_cluster, rest),
+                };
+                match found {
+                    Ok(Some(ent)) => {
+                        let mut fbuf = [0u8; 512];
+                        match fs.read_file(disk, &ent, &mut fbuf) {
+                            Ok(n) => {
+                                let text = core::str::from_utf8(&fbuf[..n]).unwrap_or("(binary file)");
+                                self.term_print(text);
+                                if n == 0 || fbuf[n - 1] != b'\n' { self.term_print("\n"); }
+                            }
+                            Err(e) => self.term_print_line(e),
+                        }
+                    }
+                    Ok(None) => self.term_print_line("File not found"),
+                    Err(e) => self.term_print_line(e),
+                }
+            }
+            "write" | "touch" => {
+                let Some(p) = rest.find(' ') else { self.term_print_line("usage: write [DIR/]FILE TEXT"); return; };
+                let path = &rest[..p];
+                let text = toolkit::trim_ascii(&rest[p + 1..]);
+                let Some(fs) = self.fat32_esp else { self.term_print_line("No FAT32 disk"); return; };
+                let Some(ref mut disk) = self.ahci else { self.term_print_line("No AHCI disk"); return; };
+                let (dir, fname) = match path.find('/') {
+                    Some(s) => (&path[..s], &path[s + 1..]),
+                    None => ("", path),
+                };
+                let target = if dir.is_empty() {
+                    Ok(fs.root_cluster)
+                } else {
+                    match fs.find_entry(disk, fs.root_cluster, dir) {
+                        Ok(Some(d)) if d.is_dir => Ok(d.first_cluster),
+                        Ok(_) => Err("write: no such directory"),
+                        Err(e) => Err(e),
+                    }
+                };
+                match target {
+                    Ok(c) => match fs.write_file(disk, c, fname, text.as_bytes()) {
+                        Ok(()) => {
+                            self.term_print_line(if dir.is_empty() { "OK: written to ESP:/" } else { "OK: written to ESP:/  (subfolder)" });
+                        }
+                        Err(e) => self.term_print_line(e),
+                    },
+                    Err(e) => self.term_print_line(e),
+                }
+            }
+            "echo" => self.term_print_line(rest),
+            "calc" => {
+                let mut it = rest.split_whitespace();
+                let (Some(a), Some(op), Some(b)) = (it.next(), it.next(), it.next()) else {
+                    self.term_print_line("usage: calc A + B  (ops: + - * / %)");
+                    return;
+                };
+                let (Some(x), Some(y)) = (toolkit::parse_i64(a), toolkit::parse_i64(b)) else {
+                    self.term_print_line("calc: bad integer");
+                    return;
+                };
+                let r = match op {
+                    "+" => Some(x.saturating_add(y)),
+                    "-" => Some(x.saturating_sub(y)),
+                    "*" => Some(x.saturating_mul(y)),
+                    "/" if y != 0 => Some(x / y),
+                    "%" if y != 0 => Some(x % y),
+                    _ => None,
+                };
+                match r {
+                    Some(v) => {
+                        let mut rb = [0u8; 32];
+                        let rl = toolkit::format_i64(v, &mut rb);
+                        self.term_print_line(core::str::from_utf8(&rb[..rl]).unwrap_or(""));
+                    }
+                    None => self.term_print_line("calc: bad operator or division by zero"),
+                }
+            }
+            "hex" | "bin" | "sqrt" | "prime" | "fib" | "fact" => {
+                let Some(v) = toolkit::parse_u64(rest) else {
+                    self.term_print_line("usage: hex|bin|sqrt|prime|fib|fact NUMBER");
+                    return;
+                };
+                let l = {
+                    let mut w = BufWriter::new(&mut nb);
+                    match name {
+                        "hex" => { w.str("0x"); w.hex64(v, 0); }
+                        "bin" => {
+                            let mut started = false;
+                            for shift in (0..64).rev() {
+                                let bit = ((v >> shift) & 1) as u8;
+                                if bit != 0 || started || shift == 0 { started = true; w.byte(b'0' + bit); }
+                            }
+                        }
+                        "sqrt" => { w.u64(toolkit::isqrt_u64(v)); }
+                        "prime" => { w.str(if toolkit::is_prime(v) { "true" } else { "false" }); }
+                        "fib" => {
+                            if v <= 93 {
+                                match toolkit::fibonacci(v as u32) { Some(r) => w.u64(r), None => w.str("too big") }
+                            } else { w.str("too big"); }
+                        }
+                        _ => {
+                            if v <= 20 {
+                                match toolkit::factorial(v as u32) { Some(r) => w.u64(r), None => w.str("too big") }
+                            } else { w.str("too big"); }
+                        }
+                    }
+                    w.pos
+                };
+                self.term_print_line(core::str::from_utf8(&nb[..l]).unwrap_or(""));
+            }
+            "b64" | "base64" => {
+                let mut ob = [0u8; 96];
+                let l = toolkit::base64_encode(rest.as_bytes(), &mut ob);
+                if l == 0 && !rest.is_empty() {
+                    self.term_print_line("b64: buffer too small (max ~70 bytes)");
+                } else {
+                    self.term_print_line(core::str::from_utf8(&ob[..l]).unwrap_or(""));
+                }
+            }
+            "unb64" => {
+                let mut ob = [0u8; 96];
+                match toolkit::base64_decode(rest.as_bytes(), &mut ob) {
+                    Some(l) => self.term_print_line(core::str::from_utf8(&ob[..l]).unwrap_or("(binary)")),
+                    None => self.term_print_line("unb64: invalid base64"),
+                }
+            }
+            "rot13" | "reverse" => {
+                let l = rest.len().min(94);
+                nb[..l].copy_from_slice(&rest.as_bytes()[..l]);
+                if name == "rot13" { toolkit::rot13(&mut nb[..l]); } else { toolkit::reverse_ascii(&mut nb[..l]); }
+                self.term_print_line(core::str::from_utf8(&nb[..l]).unwrap_or(""));
+            }
+            "hash" => {
+                let l = {
+                    let mut w = BufWriter::new(&mut nb);
+                    w.str("fnv1a64 0x"); w.hex64(toolkit::fnv1a_64(rest.as_bytes()), 0);
+                    w.str("  crc16 0x"); w.hex64(toolkit::crc16_ccitt(rest.as_bytes()) as u64, 0);
+                    w.pos
+                };
+                self.term_print_line(core::str::from_utf8(&nb[..l]).unwrap_or(""));
+            }
+            "dice" | "roll" => {
+                let r = toolkit::xorshift64(&mut self.tools_rng);
+                let l = { let mut w = BufWriter::new(&mut nb); w.str("d6: "); w.u32((r % 6 + 1) as u32); w.pos };
+                self.term_print_line(core::str::from_utf8(&nb[..l]).unwrap_or(""));
+            }
+            "rand" => {
+                let n = toolkit::parse_u64(toolkit::trim_ascii(rest)).unwrap_or(100).max(1);
+                let r = toolkit::xorshift64(&mut self.tools_rng);
+                let l = { let mut w = BufWriter::new(&mut nb); w.str("0.."); w.u64(n); w.str(" -> "); w.u64(r % n); w.pos };
+                self.term_print_line(core::str::from_utf8(&nb[..l]).unwrap_or(""));
+            }
+            "theme" => {
+                self.cfg.theme = self.cfg.theme.next();
+                self.rebuild_wallpaper();
+                let tname = self.cfg.theme.name();
+                let l = { let mut w = BufWriter::new(&mut nb); w.str("Theme: "); w.str(tname); w.pos };
+                self.term_print_line(core::str::from_utf8(&nb[..l]).unwrap_or(""));
+            }
+            "lang" => {
+                self.cfg.lang = match rest {
+                    "ru" | "ru-ru" | "рус" => Language::Ru,
+                    "en" => Language::En,
+                    _ => self.cfg.lang.toggle(),
+                };
+                self.term_print_line(if self.cfg.lang == Language::Ru { "Язык: RU" } else { "Language: EN" });
+            }
+            "open" | "start" => {
+                let target = match rest {
+                    "files" => APP_FILES,
+                    "notes" | "notepad" => APP_NOTES,
+                    "devices" => APP_DEVICES,
+                    "monitor" => APP_MONITOR,
+                    "settings" => APP_SETTINGS,
+                    "snake" => APP_SNAKE,
+                    "calc" | "calculator" => APP_CALC,
+                    "paint" => APP_PAINT,
+                    "play" | "kbg" => APP_PLAY,
+                    "volt" | "voltgrid" => APP_VOLT,
+                    "tools" | "krabtools" => APP_TOOLS,
+                    "term" | "terminal" | "shell" => APP_TERM,
+                    _ => usize::MAX,
+                };
+                if target == usize::MAX {
+                    self.term_print_line("open: apps: files notes devices monitor settings snake calc paint play volt tools term");
+                } else {
+                    self.focus_window(target);
+                }
+            }
+            "note" => {
+                self.set_note_target(self.note_dir_cluster, "NEW.TXT");
+                self.set_note_text(rest);
+                self.note_status = "From KrabShell";
+                self.focus_window(APP_NOTES);
+            }
+            "neofetch" | "fetch" => {
+                self.term_print_line("    (\\/)  KrabOS 0.6 Aurora");
+                self.term_print_line("   (oo)   OS: Rust no_std x86_64 UEFI");
+                self.term_print_line("  (____)  Shell: KrabShell");
+                let mut l = 0usize;
+                for &b in self.cpu_vendor.iter() {
+                    if b != 0 && l < 40 { nb[l] = b; l += 1; }
+                }
+                if l < 94 { nb[l] = b' '; l += 1; }
+                let brand = core::str::from_utf8(&self.cpu_brand[..self.cpu_brand_len.min(48)]).unwrap_or("");
+                let bl = brand.len().min(nb.len() - l);
+                nb[l..l + bl].copy_from_slice(&brand.as_bytes()[..bl]);
+                l += bl;
+                self.term_print_line(core::str::from_utf8(&nb[..l]).unwrap_or(""));
+                let tot = self.info.total_ram_bytes / (1024 * 1024);
+                let useb = self.info.usable_ram_bytes / (1024 * 1024);
+                let l = {
+                    let mut w = BufWriter::new(&mut nb);
+                    w.str("          RAM: "); w.u64(useb); w.str(" / "); w.u64(tot); w.str(" MiB");
+                    w.pos
+                };
+                self.term_print_line(core::str::from_utf8(&nb[..l]).unwrap_or(""));
+                let fb = self.info.fb;
+                let l = {
+                    let mut w = BufWriter::new(&mut nb);
+                    w.str("          Display: "); w.u32(fb.width); w.byte(b'x'); w.u32(fb.height);
+                    w.str("  Theme: "); w.str(self.cfg.theme.name());
+                    w.str(if self.cfg.lang == Language::Ru { "  Lang: RU" } else { "  Lang: EN" });
+                    w.pos
+                };
+                self.term_print_line(core::str::from_utf8(&nb[..l]).unwrap_or(""));
+            }
+            "linux" | "run" => {
+                let target = if rest.is_empty() || rest.eq_ignore_ascii_case("demo") || rest.eq_ignore_ascii_case("hello.elf") {
+                    "HELLO.ELF"
+                } else {
+                    rest
+                };
+                if target.eq_ignore_ascii_case("HELLO.ELF") {
+                    self.exec_linux_bytes(crate::linux::HELLO_ELF, "HELLO.ELF");
+                } else {
+                    let ebuf = crate::linux::file_buf_mut();
+                    let loaded = if let (Some(fs), Some(ref mut disk)) = (self.active_fs(), &mut self.ahci) {
+                        match fs.find_entry(disk, self.cur_dir_cluster, target) {
+                            Ok(Some(ent)) if !ent.is_dir => fs.read_file(disk, &ent, ebuf).ok(),
+                            _ => None,
+                        }
+                    } else {
+                        None
+                    };
+                    if let Some(n) = loaded {
+                        let slice = &crate::linux::file_buf_mut()[..n];
+                        self.exec_linux_bytes(slice, target);
+                    } else {
+                        self.term_print_line("linux: file not found (try: linux demo)");
+                    }
+                }
+            }
+            "elfinfo" => {
+                let data = crate::linux::HELLO_ELF;
+                match common::elf64::validate_elf64(data, 2 * 1024 * 1024) {
+                    Ok(info) => {
+                        let l = {
+                            let mut w = BufWriter::new(&mut nb);
+                            w.str("HELLO.ELF: ");
+                            w.str(if info.elf_type == common::elf64::ET_DYN { "ET_DYN(PIE)" } else { "ET_EXEC" });
+                            w.str(" x86_64 static, PT_LOAD=");
+                            w.u32(info.load_count as u32);
+                            w.str(", entry=0x");
+                            w.hex64(info.entry, 0);
+                            w.str(", span=");
+                            w.u64(info.span());
+                            w.str(" B");
+                            w.pos
+                        };
+                        self.term_print_line(core::str::from_utf8(&nb[..l]).unwrap_or(""));
+                    }
+                    Err(e) => self.term_print_line(e.as_str()),
+                }
+            }
+            "reboot" => { self.term_print_line("Rebooting..."); arch::reboot(); }
+            "poweroff" | "shutdown" | "off" | "halt" => { self.term_print_line("Power off..."); arch::halt_forever(); }
+            _ => {
+                let l = {
+                    let mut w = BufWriter::new(&mut nb);
+                    w.str(if ru { "Неизвестная команда: " } else { "Unknown command: " });
+                    w.str(name);
+                    w.str(if ru { " (help — список)" } else { " (try: help)" });
+                    w.pos
+                };
+                self.term_print_line(core::str::from_utf8(&nb[..l]).unwrap_or(""));
+            }
+        }
+    }
+
+    fn exec_linux_bytes(&mut self, data: &[u8], name: &str) {
+        let mut hdr = [0u8; 80];
+        let hl = {
+            let mut w = BufWriter::new(&mut hdr);
+            w.str("[linux] running ");
+            w.str(name);
+            w.pos
+        };
+        self.term_print_line(core::str::from_utf8(&hdr[..hl]).unwrap_or(""));
+        match crate::linux::run_elf(data, name) {
+            Ok(res) => {
+                if let Ok(s) = core::str::from_utf8(res.stdout) {
+                    for line in s.lines() {
+                        self.term_print_line(line);
+                    }
+                }
+                let mut fb = [0u8; 80];
+                let fl = {
+                    let mut w = BufWriter::new(&mut fb);
+                    w.str("[linux] exit=");
+                    if res.exit_code < 0 {
+                        w.byte(b'-');
+                        w.u64((-res.exit_code) as u64);
+                    } else {
+                        w.u64(res.exit_code as u64);
+                    }
+                    w.str("  syscalls=");
+                    w.u64(res.syscalls);
+                    w.pos
+                };
+                self.term_print_line(core::str::from_utf8(&fb[..fl]).unwrap_or(""));
+            }
+            Err(e) => {
+                let mut eb = [0u8; 96];
+                let el = {
+                    let mut w = BufWriter::new(&mut eb);
+                    w.str("[linux] error: ");
+                    w.str(e.as_str());
+                    w.pos
+                };
+                self.term_print_line(core::str::from_utf8(&eb[..el]).unwrap_or(""));
+            }
+        }
+    }
+
+    fn draw_app_term(&mut self, x: usize, y: usize, w: usize, _accent: u32) {
+        self.canvas.fill_rounded_rect_alpha(x + 8, y + 6, w - 16, 344, 10, 0x050814, 215);
+        self.canvas.stroke_rounded_rect_alpha(x + 8, y + 6, w - 16, 344, 10, 0x22C55E, 90);
+        let mut tb = [0u8; 2048];
+        let n = self.term_len.min(2048);
+        tb[..n].copy_from_slice(&self.term_buf[..n]);
+        const MAXL: usize = 300;
+        let mut starts = [0usize; MAXL];
+        let mut lens = [0usize; MAXL];
+        let mut count = 0usize;
+        let mut i = 0usize;
+        while i < n && count < MAXL {
+            let line_start = i;
+            while i < n && tb[i] != b'\n' { i += 1; }
+            let line_len = i - line_start;
+            if i < n && tb[i] == b'\n' { i += 1; }
+            if line_len == 0 {
+                if count < MAXL { starts[count] = line_start; lens[count] = 0; count += 1; }
+                continue;
+            }
+            let mut off = 0usize;
+            while off < line_len && count < MAXL {
+                let mut take = (line_len - off).min(86);
+                while take > 0 && off + take < line_len && (tb[line_start + off + take] & 0xC0) == 0x80 { take -= 1; }
+                if take == 0 { break; }
+                starts[count] = line_start + off;
+                lens[count] = take;
+                count += 1;
+                off += take;
+            }
+        }
+        let max_lines = 21usize;
+        let first = count.saturating_sub(max_lines);
+        let mut row = 0usize;
+        for idx in first..count {
+            let st = starts[idx];
+            let len = lens[idx];
+            let line = core::str::from_utf8(&tb[st..st + len]).unwrap_or("");
+            self.canvas.draw_str(x + 18, y + 14 + row * 16, line, 0xCBD5E1, None, 1, 1);
+            row += 1;
+        }
+        // Input row
+        self.canvas.fill_rounded_rect_alpha(x + 8, y + 358, w - 16, 28, 8, 0xFFFFFF, 16);
+        self.canvas.stroke_rounded_rect_alpha(x + 8, y + 358, w - 16, 28, 8, 0x22C55E, 120);
+        self.canvas.draw_str_bold(x + 16, y + 367, TERM_PROMPT, 0x22C55E, 1, 1);
+        let mut ib = [0u8; 64];
+        let il = self.term_in_copy(&mut ib);
+        let s = core::str::from_utf8(&ib[..il]).unwrap_or("");
+        let ix = x + 16 + Canvas::text_width(TERM_PROMPT, 1);
+        self.canvas.draw_str(ix, y + 367, s, 0xF1F5F9, None, 1, 1);
+        if self.cursor_on {
+            self.canvas.fill_rect(ix + Canvas::text_width(s, 1) + 1, y + 364, 2, 14, 0x22C55E);
+        }
     }
 }
 

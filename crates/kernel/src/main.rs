@@ -4,6 +4,7 @@
 mod arch;
 mod desktop;
 mod drivers;
+mod linux;
 
 use core::panic::PanicInfo;
 
@@ -44,7 +45,7 @@ pub extern "sysv64" fn _start(boot_info: *const BootInfo) -> ! {
 extern "sysv64" fn kernel_main(boot_info_ptr: *const BootInfo) -> ! {
     arch::cli();
     common::uefi::serial_init();
-    serial_write_str("\n[KERNEL] KrabOS 0.4 Aurora GUI Desktop Kernel entered!\n");
+    serial_write_str("\n[KERNEL] KrabOS 0.6 Aurora GUI Desktop Kernel entered!\n");
 
     if boot_info_ptr.is_null() {
         serial_write_str("[KERNEL] FATAL: BootInfo pointer is null!\n");
@@ -65,6 +66,24 @@ extern "sysv64" fn kernel_main(boot_info_ptr: *const BootInfo) -> ! {
     arch::set_exception_handler(on_exception);
     arch::init_idt();
     arch::init_pic_and_pit();
+    linux::init();
+    match linux::run_elf(linux::HELLO_ELF, "HELLO.ELF") {
+        Ok(res) => {
+            let mut lb = [0u8; 80];
+            let mut lw = BufWriter::new(&mut lb);
+            lw.str("[LINUX] self-test HELLO.ELF exit=");
+            lw.u64(res.exit_code as u64);
+            lw.str(" syscalls=");
+            lw.u64(res.syscalls);
+            lw.byte(b'\n');
+            serial_write_str(core::str::from_utf8(&lw.buf[..lw.pos]).unwrap_or(""));
+        }
+        Err(e) => {
+            serial_write_str("[LINUX] self-test FAILED: ");
+            serial_write_str(e.as_str());
+            serial_write_str("\n");
+        }
+    }
     serial_write_str("[KERNEL] GDT, Paging, IDT, PIC (IRQ0/1/2/12), PIT ready\n");
 
     // 1. PS/2 + VMware vmmouse driver
@@ -159,7 +178,7 @@ extern "sysv64" fn kernel_main(boot_info_ptr: *const BootInfo) -> ! {
     // Drain any leftover key/mouse bytes from UEFI before enabling IRQs (edge-triggered i8042!)
     mouse::drain_i8042();
     arch::sti();
-    serial_write_str("[KERNEL] KrabOS 0.4 Aurora Desktop GUI ready!\n");
+    serial_write_str("[KERNEL] KrabOS 0.6 Aurora Desktop GUI ready!\n");
 
     loop {
         arch::cli();

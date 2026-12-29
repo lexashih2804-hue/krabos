@@ -1,5 +1,6 @@
 /target/
 /dist/
+/keys/
 /vm/
 *.iso
 *.vmdk

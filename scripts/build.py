@@ -8,6 +8,9 @@ import subprocess
 import sys
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import krabos_sign
+
 ROOT = Path(__file__).resolve().parent.parent
 TARGET_DIR = ROOT / "target"
 DIST_DIR = ROOT / "dist"
@@ -123,9 +126,10 @@ sata0:1.startConnected = "TRUE"
     vmx = f""".encoding = "UTF-8"
 config.version = "8"
 virtualHW.version = "21"
-displayName = "KrabOS 0.1"
+displayName = "KrabOS 0.6"
 guestOS = "other-64"
 firmware = "efi"
+bios.bootOrder = "cdrom,hdd"
 memsize = "512"
 numvcpus = "1"
 pciBridge0.present = "TRUE"
@@ -176,9 +180,14 @@ def main() -> None:
     assert bootloader_efi.exists(), f"Missing {bootloader_efi}"
     shutil.copy2(bootloader_efi, DIST_DIR / "BOOTX64.EFI")
 
-    # 4. Build custom UEFI installer (embedding bootloader + kernel)
+    # 3b. Secure Boot: Authenticode-sign the bootloader first, so the installer
+    # embeds the signed image (which it writes to \EFI\BOOT\BOOTX64.EFI).
+    sign_key, sign_cert = krabos_sign.load_material(create=True)
+    krabos_sign.sign_file(DIST_DIR / "BOOTX64.EFI", sign_key, sign_cert)
+
+    # 4. Build custom UEFI installer (embedding signed bootloader + kernel)
     i_env = os.environ.copy()
-    i_env["KRABOS_BOOTLOADER_EFI"] = str(bootloader_efi)
+    i_env["KRABOS_BOOTLOADER_EFI"] = str(DIST_DIR / "BOOTX64.EFI")
     i_env["KRABOS_KERNEL_BIN"] = str(kernel_bin)
     run(
         ["cargo", "build", "-p", "installer", "--target", "x86_64-unknown-uefi", "--release"],
@@ -188,22 +197,26 @@ def main() -> None:
     installer_efi = TARGET_DIR / "x86_64-unknown-uefi" / "release" / "installer.efi"
     assert installer_efi.exists(), f"Missing {installer_efi}"
     shutil.copy2(installer_efi, DIST_DIR / "INSTALLER.EFI")
+    krabos_sign.sign_file(DIST_DIR / "INSTALLER.EFI", sign_key, sign_cert)
+    krabos_sign.export_secureboot(sign_cert)
 
     print(f"Kernel:     {(DIST_DIR / 'KERNEL.BIN').stat().st_size} bytes")
-    print(f"Bootloader: {(DIST_DIR / 'BOOTX64.EFI').stat().st_size} bytes")
-    print(f"Installer:  {(DIST_DIR / 'INSTALLER.EFI').stat().st_size} bytes")
+    print(f"Bootloader: {(DIST_DIR / 'BOOTX64.EFI').stat().st_size} bytes (Authenticode-signed)")
+    print(f"Installer:  {(DIST_DIR / 'INSTALLER.EFI').stat().st_size} bytes (Authenticode-signed)")
+    print(f"Secure Boot cert: {DIST_DIR / 'secureboot' / 'KrabOS.cer'}")
 
-    # 5. Stage ISO directory and create FAT16 EFI boot image
+    # 5. Stage ISO directory and create FAT16 EFI boot image (signed installer)
     iso_root = DIST_DIR / "iso_root"
     if iso_root.exists():
         shutil.rmtree(iso_root)
     (iso_root / "EFI" / "BOOT").mkdir(parents=True)
-    shutil.copy2(installer_efi, iso_root / "EFI" / "BOOT" / "BOOTX64.EFI")
+    signed_installer = (DIST_DIR / "INSTALLER.EFI").read_bytes()
+    shutil.copy2(DIST_DIR / "INSTALLER.EFI", iso_root / "EFI" / "BOOT" / "BOOTX64.EFI")
     efiboot_img = iso_root / "efiboot.img"
-    make_fat16_efi_img(installer_efi.read_bytes(), efiboot_img, size_mb=8)
+    make_fat16_efi_img(signed_installer, efiboot_img, size_mb=8)
 
     # 6. Build bootable EFI ISO with xorriso (use relative paths to avoid non-ASCII issues)
-    iso_name = "krabos-v0.5.iso"
+    iso_name = "krabos-v0.6.iso"
     iso_out = DIST_DIR / iso_name
     if iso_out.exists():
         iso_out.unlink()
@@ -212,7 +225,7 @@ def main() -> None:
             XORRISO,
             "-as", "mkisofs",
             "-R", "-J",
-            "-V", "KRABOS_05_INST",
+            "-V", "KRABOS_06_INST",
             "-e", "efiboot.img",
             "-no-emul-boot",
             "-isohybrid-gpt-basdat",

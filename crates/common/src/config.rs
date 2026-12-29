@@ -120,6 +120,8 @@ pub struct OsConfig {
     pub installed_disk_mb: u32,
     pub esp_mb: u32,
     pub data_part_mb: u32,
+    pub recovery_part_mb: u32,
+    pub partition_count: u32,
 }
 
 impl OsConfig {
@@ -137,6 +139,8 @@ impl OsConfig {
             installed_disk_mb: 0,
             esp_mb: 64,
             data_part_mb: 0,
+            recovery_part_mb: 0,
+            partition_count: 0,
         };
         cfg.set_hostname("krab-pc");
         cfg.set_username("vlad");
@@ -200,6 +204,16 @@ impl OsConfig {
                             cfg.data_part_mb = n;
                         }
                     }
+                    "recovery_mb" => {
+                        if let Some(n) = parse_u32(v) {
+                            cfg.recovery_part_mb = n;
+                        }
+                    }
+                    "parts" => {
+                        if let Some(n) = parse_u32(v) {
+                            cfg.partition_count = n;
+                        }
+                    }
                     _ => {}
                 }
             }
@@ -209,7 +223,7 @@ impl OsConfig {
 
     pub fn serialize(&self, out: &mut [u8]) -> usize {
         let mut w = BufWriter::new(out);
-        w.str("# KrabOS 0.3 configuration\nlang=");
+        w.str("# KrabOS 0.6 configuration\nlang=");
         w.str(self.lang.code());
         w.str("\ntz_offset=");
         if self.tz_offset_hours < 0 {
@@ -234,6 +248,10 @@ impl OsConfig {
         w.u32(self.esp_mb);
         w.str("\ndata_mb=");
         w.u32(self.data_part_mb);
+        w.str("\nrecovery_mb=");
+        w.u32(self.recovery_part_mb);
+        w.str("\nparts=");
+        w.u32(self.partition_count);
         w.str("\n");
         w.pos
     }
@@ -367,6 +385,8 @@ mod tests {
         cfg.installed_disk_mb = 256;
         cfg.esp_mb = 64;
         cfg.data_part_mb = 128;
+        cfg.recovery_part_mb = 64;
+        cfg.partition_count = 3;
         let mut buf = [0u8; 320];
         let len = cfg.serialize(&mut buf);
         let text = core::str::from_utf8(&buf[..len]).unwrap();
@@ -380,5 +400,7 @@ mod tests {
         assert!(parsed.minimal_preset);
         assert_eq!(parsed.esp_mb, 64);
         assert_eq!(parsed.data_part_mb, 128);
+        assert_eq!(parsed.recovery_part_mb, 64);
+        assert_eq!(parsed.partition_count, 3);
     }
 }

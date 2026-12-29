@@ -199,6 +199,9 @@ impl Fat32Fs {
         let mut cur = dir_cluster;
         let mut sec = [0u8; SECTOR_SIZE];
         let mut guard = 0usize;
+        let mut lfn = [0u16; 39]; // up to 3 VFAT LFN slots (ASCII names <= 12 chars used)
+        let mut lfn_len = 0usize;
+        let mut lfn_on = false;
         while cur >= 2 && cur < 0x0FFF_FFF8 && guard < 64 {
             let lba = self.cluster_lba(cur);
             for s in 0..self.sectors_per_cluster {
@@ -210,11 +213,35 @@ impl Fat32Fs {
                         return Ok(count);
                     }
                     if first == 0xE5 {
+                        lfn_on = false;
+                        lfn_len = 0;
                         continue;
                     }
                     let attr = sec[off + 11];
-                    if attr == 0x0F || (attr & 0x08) != 0 {
-                        continue; // skip LFN and volume label
+                    if attr == 0x0F {
+                        let ord = (first & 0x1F) as usize;
+                        if (1..=3).contains(&ord) {
+                            let base = (ord - 1) * 13;
+                            let mut chars = [0u16; 13];
+                            for j in 0..5 {
+                                chars[j] = u16_le(&sec, off + 1 + j * 2);
+                            }
+                            for j in 0..6 {
+                                chars[5 + j] = u16_le(&sec, off + 14 + j * 2);
+                            }
+                            for j in 0..2 {
+                                chars[11 + j] = u16_le(&sec, off + 28 + j * 2);
+                            }
+                            lfn[base..base + 13].copy_from_slice(&chars);
+                            lfn_len = lfn_len.max(base + 13);
+                            lfn_on = true;
+                        }
+                        continue;
+                    }
+                    if (attr & 0x08) != 0 {
+                        lfn_on = false;
+                        lfn_len = 0;
+                        continue; // volume label
                     }
                     if count >= out.len() {
                         return Ok(count);
@@ -224,6 +251,22 @@ impl Fat32Fs {
                     let mut entry = DirEntry::empty();
                     entry.raw_83 = raw;
                     entry.name_len = format_83(&raw, &mut entry.name);
+                    if lfn_on {
+                        let mut ll = 0usize;
+                        while ll < lfn_len && ll < entry.name.len() {
+                            let ch = lfn[ll];
+                            if ch == 0 || ch == 0xFFFF || ch >= 0x80 {
+                                break;
+                            }
+                            entry.name[ll] = ch as u8;
+                            ll += 1;
+                        }
+                        if ll > 0 {
+                            entry.name_len = ll;
+                        }
+                    }
+                    lfn_on = false;
+                    lfn_len = 0;
                     entry.is_dir = (attr & 0x10) != 0;
                     let hi = u16_le(&sec, off + 20) as u32;
                     let lo = u16_le(&sec, off + 26) as u32;
@@ -462,7 +505,7 @@ fn put_u32(b: &mut [u8], off: usize, v: u32) {
 mod tests {
     use super::*;
     use crate::config::{AccentTheme, OsConfig};
-    use crate::disk::{install_krabos, InstallPayload, InstallPlan};
+    use crate::disk::{install_krabos, DiskLayout, InstallPayload, LayoutPreset};
 
     struct MemDisk(std::vec::Vec<u8>);
     impl BlockDevice for MemDisk {
@@ -490,41 +533,64 @@ mod tests {
         let mut cfg = OsConfig::default_config();
         cfg.set_hostname("ahci-box");
         cfg.theme = AccentTheme::Sunset;
+        let layout = DiskLayout::preset(LayoutPreset::Single, 96);
         let payload = InstallPayload {
             bootloader_efi: b"MZ_BOOTLOADER_TEST",
             kernel_bin: b"\x7FELF_KERNEL_TEST",
             config: &cfg,
             readme: b"Welcome to KrabOS!",
-            plan: InstallPlan { esp_mb: 94, data_mb: 0, full_verify: true },
+            layout: &layout,
+            full_verify: true,
         };
         install_krabos(&mut disk, &payload, |_, _| {}).unwrap();
 
         let fs = Fat32Fs::mount(&mut disk).unwrap();
-        let os_dir = fs.find_entry(&mut disk, fs.root_cluster, "OS").unwrap().unwrap();
-        assert!(os_dir.is_dir);
+        // New Windows-style layout: \System, \ProgramFiles, \User
+        let root_entries = {
+            let mut e = [DirEntry::empty(); 16];
+            let n = fs.list_dir(&mut disk, fs.root_cluster, &mut e).unwrap();
+            e[..n].to_vec()
+        };
+        let names: std::vec::Vec<&str> = root_entries.iter().map(|e| e.name_str()).collect();
+        assert!(names.contains(&"SYSTEM"), "root: {:?}", names);
+        assert!(names.contains(&"ProgramFiles"), "LFN ProgramFiles missing: {:?}", names);
+        assert!(names.contains(&"USER"), "root: {:?}", names);
+        assert!(!names.contains(&"OS"));
 
-        // Read existing OS.CFG
-        let cfg_entry = fs.find_entry(&mut disk, os_dir.first_cluster, "OS.CFG").unwrap().unwrap();
+        let sys_dir = fs.find_entry(&mut disk, fs.root_cluster, "SYSTEM").unwrap().unwrap();
+        let user_dir = fs.find_entry(&mut disk, fs.root_cluster, "USER").unwrap().unwrap();
+        let pf_dir = fs.find_entry(&mut disk, fs.root_cluster, "PROGRA~1").unwrap().unwrap();
+        assert!(sys_dir.is_dir && user_dir.is_dir && pf_dir.is_dir);
+
+        // Read existing OS.CFG from \System
+        let cfg_entry = fs.find_entry(&mut disk, sys_dir.first_cluster, "OS.CFG").unwrap().unwrap();
         let mut buf = [0u8; 512];
         let n = fs.read_file(&mut disk, &cfg_entry, &mut buf).unwrap();
         assert!(core::str::from_utf8(&buf[..n]).unwrap().contains("hostname=ahci-box"));
 
+        // \ProgramFiles holds README.TXT, DEMO.KBG, VOLTGRID.KBG; \User has NOTES.TXT
+        assert!(fs.find_entry(&mut disk, pf_dir.first_cluster, "README.TXT").unwrap().is_some());
+        assert!(fs.find_entry(&mut disk, pf_dir.first_cluster, "DEMO.KBG").unwrap().is_some());
+        assert!(fs.find_entry(&mut disk, pf_dir.first_cluster, "VOLTGRID.KBG").unwrap().is_some());
+        assert!(fs.find_entry(&mut disk, user_dir.first_cluster, "NOTES.TXT").unwrap().is_some());
+
         // Create new NOTES.TXT and overwrite OS.CFG
-        fs.write_file(&mut disk, os_dir.first_cluster, "NOTES.TXT", b"Saved via FAT32 driver!").unwrap();
-        fs.write_file(&mut disk, os_dir.first_cluster, "OS.CFG", b"hostname=saved-pc\ntheme=emerald\n").unwrap();
+        fs.write_file(&mut disk, user_dir.first_cluster, "NOTES.TXT", b"Saved via FAT32 driver!").unwrap();
+        fs.write_file(&mut disk, sys_dir.first_cluster, "OS.CFG", b"hostname=saved-pc\ntheme=emerald\n").unwrap();
 
         // Re-mount cleanly and verify persistence + untouched kernel
         let fs2 = Fat32Fs::mount(&mut disk).unwrap();
-        let os2 = fs2.find_entry(&mut disk, fs2.root_cluster, "OS").unwrap().unwrap();
-        let notes = fs2.find_entry(&mut disk, os2.first_cluster, "NOTES.TXT").unwrap().unwrap();
+        let sys2 = fs2.find_entry(&mut disk, fs2.root_cluster, "SYSTEM").unwrap().unwrap();
+        let user2 = fs2.find_entry(&mut disk, fs2.root_cluster, "USER").unwrap().unwrap();
+        let notes = fs2.find_entry(&mut disk, user2.first_cluster, "NOTES.TXT").unwrap().unwrap();
         let n2 = fs2.read_file(&mut disk, &notes, &mut buf).unwrap();
         assert_eq!(&buf[..n2], b"Saved via FAT32 driver!");
 
-        let cfg2 = fs2.find_entry(&mut disk, os2.first_cluster, "OS.CFG").unwrap().unwrap();
+        let cfg2 = fs2.find_entry(&mut disk, sys2.first_cluster, "OS.CFG").unwrap().unwrap();
         let n3 = fs2.read_file(&mut disk, &cfg2, &mut buf).unwrap();
         assert_eq!(&buf[..n3], b"hostname=saved-pc\ntheme=emerald\n");
 
-        let kern = fs2.find_entry(&mut disk, os2.first_cluster, "KERNEL.BIN").unwrap().unwrap();
+        let kern = fs2.find_entry(&mut disk, sys2.first_cluster, "KERNEL.BIN").unwrap().unwrap();
         let nk = fs2.read_file(&mut disk, &kern, &mut buf).unwrap();
         assert_eq!(&buf[..nk], b"\x7FELF_KERNEL_TEST");
     }
