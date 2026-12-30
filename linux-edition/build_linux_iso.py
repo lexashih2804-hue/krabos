@@ -23,7 +23,7 @@ CACHE_DIR = BASE_DIR / "cache"
 TCZ_CACHE = CACHE_DIR / "tcz"
 ISO_SRC = BASE_DIR / "iso_src"
 DIST_DIR = BASE_DIR / "dist"
-OUT_ISO = DIST_DIR / "KrabOS-Aurora-v6.iso"
+OUT_ISO = DIST_DIR / "KrabOS-Aurora-Portable-v7.iso"
 
 XORRISO = Path(r"D:\programmirovannie\Cosmos\Tools\xorriso\xorriso.exe")
 
@@ -555,10 +555,58 @@ while [ ! -x /usr/local/bin/Xorg ] && [ $i -lt 30 ]; do
     sleep 0.5
     i=$((i + 1))
 done
-# Ensure writable App Store directory & official TinyCore mirror
-mkdir -p /tmp/tce/optional /tmp/tce/ondemand
-chown -R tc:staff /tmp/tce
-ln -sfn /tmp/tce /etc/sysconfig/tcedir
+# Auto-detect persistent storage (USB/disk labeled KRABOS_USB / KRABOS_DATA, or partition containing krabos-data)
+PERSIST_MNT=""
+for lbl in KRABOS_USB KRABOS_DATA; do
+    pdev="$(blkid -L "$lbl" 2>/dev/null || true)"
+    if [ -n "$pdev" ]; then
+        mkdir -p /mnt/krabos_persist
+        if mount -o rw "$pdev" /mnt/krabos_persist 2>/dev/null; then
+            PERSIST_MNT=/mnt/krabos_persist
+            break
+        fi
+    fi
+done
+if [ -z "$PERSIST_MNT" ]; then
+    for dev in /dev/sd*[0-9] /dev/nvme*p[0-9] /dev/vd*[0-9]; do
+        [ -b "$dev" ] || continue
+        mkdir -p /mnt/krabos_persist
+        if mount -o rw "$dev" /mnt/krabos_persist 2>/dev/null; then
+            if [ -d /mnt/krabos_persist/tce ] || [ -d /mnt/krabos_persist/krabos-data ]; then
+                PERSIST_MNT=/mnt/krabos_persist
+                break
+            fi
+            umount /mnt/krabos_persist 2>/dev/null || true
+        fi
+    done
+fi
+
+if [ -n "$PERSIST_MNT" ]; then
+    mkdir -p "$PERSIST_MNT/tce/optional" "$PERSIST_MNT/tce/ondemand" "$PERSIST_MNT/krabapps" "$PERSIST_MNT/home_tc"
+    chown -R tc:staff "$PERSIST_MNT/tce" "$PERSIST_MNT/krabapps" "$PERSIST_MNT/home_tc" 2>/dev/null || true
+    ln -sfn "$PERSIST_MNT/tce" /etc/sysconfig/tcedir
+    ln -sfn "$PERSIST_MNT/krabapps" /opt/krabapps
+    echo "PERSIST=$PERSIST_MNT" > /tmp/krabos-persist.info
+    # Auto-load previously installed user extensions (excluding already loaded ones)
+    for t in "$PERSIST_MNT"/tce/optional/*.tcz; do
+        [ -f "$t" ] || continue
+        base="$(basename "$t" .tcz)"
+        [ -e "/usr/local/tce.installed/$base" ] && continue
+        su - tc -c "tce-load -i '$t'" >/dev/null 2>&1 || true
+    done
+    # Restore saved Desktop shortcuts & VS Code launcher if present
+    [ -f "$PERSIST_MNT/krabapps/VSCode-linux-x64/bin/code" ] && {
+        printf '#!/bin/sh\nexec /opt/krabapps/VSCode-linux-x64/bin/code --no-sandbox --disable-gpu-sandbox "$@"\n' > /usr/local/bin/code
+        chmod 755 /usr/local/bin/code
+    }
+    [ -d "$PERSIST_MNT/home_tc/Desktop" ] && cp -an "$PERSIST_MNT/home_tc/Desktop/." /home/tc/Desktop/ 2>/dev/null || true
+else
+    # Fallback writable RAM storage (still lets KrabStore work cleanly)
+    mkdir -p /tmp/tce/optional /tmp/tce/ondemand /opt/krabapps
+    chown -R tc:staff /tmp/tce /opt/krabapps
+    ln -sfn /tmp/tce /etc/sysconfig/tcedir
+    echo "PERSIST=RAM" > /tmp/krabos-persist.info
+fi
 echo "http://repo.tinycorelinux.net/" > /opt/tcemirror
 chown tc:staff /opt/tcemirror
 [ -x /usr/local/bin/Xorg ] && echo "Xorg" > /etc/sysconfig/Xserver
@@ -618,7 +666,7 @@ if command -v amixer >/dev/null 2>&1; then
     amixer set Front 90% unmute >> "$LOG" 2>&1 || true
 fi
 
-echo "[store] tcedir=$(readlink /etc/sysconfig/tcedir 2>/dev/null) mirror=$(cat /opt/tcemirror 2>/dev/null)" >> "$LOG"
+echo "[store] tcedir=$(readlink /etc/sysconfig/tcedir 2>/dev/null) persist=$(cat /tmp/krabos-persist.info 2>/dev/null) mirror=$(cat /opt/tcemirror 2>/dev/null)" >> "$LOG"
 if wget -q -T 8 -O /tmp/tce/info.lst.gz "http://repo.tinycorelinux.net/15.x/x86_64/tcz/info.lst.gz" 2>/dev/null; then
     echo "[store] repo OK: info.lst.gz=$(wc -c < /tmp/tce/info.lst.gz) bytes" >> "$LOG"
 else
@@ -787,14 +835,14 @@ MENU COLOR timeout_msg  37;40   #ff94a3b8 #00000000 std
 MENU COLOR tabmsg       36;40   #ff38bdf8 #00000000 std
 
 LABEL krabos
-MENU LABEL KrabOS Aurora Linux Desktop (Firefox + App Store)
+MENU LABEL KrabOS Aurora Portable (Auto-Save Persistence)
 TEXT HELP
-Boot KrabOS Aurora dark desktop with Openbox, Firefox ESR,
-PCManFM, App Store, VMware SVGA3D, ALSA audio, and DHCP LAN.
+Boot KrabOS Aurora with automatic persistence on KRABOS_USB / KRABOS_DATA
+or any disk containing /tce or /krabos-data. Includes KrabStore & Firefox.
 ENDTEXT
 KERNEL /boot/vmlinuz64
 INITRD /boot/krab64.gz
-APPEND quiet loglevel=0 cde noicons desktop=openbox max_loop=255 console=ttyS0,115200 console=tty0
+APPEND quiet loglevel=0 cde waitusb=5 noicons desktop=openbox max_loop=255 console=ttyS0,115200 console=tty0
 
 LABEL krabos_safe
 MENU LABEL KrabOS Aurora - Safe Graphics Mode (nomodeset)
@@ -828,8 +876,8 @@ if loadfont unicode ; then
     terminal_output gfxterm
 fi
 
-menuentry "KrabOS Aurora Linux Desktop (Firefox + App Store)" {
-  linux /boot/vmlinuz64 quiet loglevel=0 cde noicons desktop=openbox max_loop=255 console=ttyS0,115200 console=tty0
+menuentry "KrabOS Aurora Portable (Auto-Save Persistence)" {
+  linux /boot/vmlinuz64 quiet loglevel=0 cde waitusb=5 noicons desktop=openbox max_loop=255 console=ttyS0,115200 console=tty0
   initrd /boot/krab64.gz
 }
 
