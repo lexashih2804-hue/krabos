@@ -23,7 +23,7 @@ CACHE_DIR = BASE_DIR / "cache"
 TCZ_CACHE = CACHE_DIR / "tcz"
 ISO_SRC = BASE_DIR / "iso_src"
 DIST_DIR = BASE_DIR / "dist"
-OUT_ISO = DIST_DIR / "KrabOS-Aurora-v5.iso"
+OUT_ISO = DIST_DIR / "KrabOS-Aurora-v6.iso"
 
 XORRISO = Path(r"D:\programmirovannie\Cosmos\Tools\xorriso\xorriso.exe")
 
@@ -57,6 +57,7 @@ ROOT_EXTENSIONS = [
     "wget.tcz",
     "tar.tcz",
     "xz.tcz",
+    "dosfstools.tcz",
 ]
 
 DROP_EXTENSIONS = {"Xfbdev.tcz", "flwm.tcz", "wbar.tcz"}
@@ -371,6 +372,8 @@ osd.label.text.color: #F1F5F9
     openbox_menu = """<?xml version="1.0" encoding="UTF-8"?>
 <openbox_menu xmlns="http://openbox.org/3.4/menu">
   <menu id="root-menu" label="KrabOS Aurora">
+    <item label="Install KrabOS (USB/Disk)"><action name="Execute"><command>/opt/krabos-install.sh</command></action></item>
+    <separator/>
     <item label="Firefox (Browser)"><action name="Execute"><command>firefox</command></action></item>
     <item label="App Store (Apps)"><action name="Execute"><command>/opt/krabos-store.sh</command></action></item>
     <item label="Files (PCManFM)"><action name="Execute"><command>pcmanfm</command></action></item>
@@ -453,6 +456,13 @@ Exec=galculator
 Icon=accessories-calculator
 Terminal=false
 """
+    desk_install = """[Desktop Entry]
+Type=Application
+Name=Install KrabOS
+Exec=/opt/krabos-install.sh
+Icon=drive-removable-media-usb
+Terminal=false
+"""
 
     # Firefox enterprise policy: dark theme + clean homepage + disable welcome popup spam
     ff_policies = """{
@@ -502,6 +512,13 @@ show_documents=0
 show_trash=0
 show_mounts=0
 """
+
+    install_sh = r"""#!/bin/sh
+export HOME=/home/tc
+export GTK_THEME=Adwaita:dark
+export GI_TYPELIB_PATH=/usr/local/lib/girepository-1.0:/usr/lib/girepository-1.0
+exec python3.9 /opt/krabinstall.py > /tmp/krabinstall.log 2>&1
+""".replace("\r\n", "\n")
 
     panel_sh = r"""#!/bin/sh
 export HOME=/home/tc
@@ -697,6 +714,8 @@ sudo chmod 666 /dev/ttyS0 2>/dev/null || true
         ("opt/krabstore.py", (BASE_DIR / "krabstore.py").read_bytes(), 0o100755, 0, 0),
         ("opt/krabos-panel.sh", panel_sh.encode("utf-8"), 0o100755, 0, 0),
         ("opt/krabpanel.py", (BASE_DIR / "krabpanel.py").read_bytes(), 0o100755, 0, 0),
+        ("opt/krabos-install.sh", install_sh.encode("utf-8"), 0o100755, 0, 0),
+        ("opt/krabinstall.py", (BASE_DIR / "krabinstall.py").read_bytes(), 0o100755, 0, 0),
         ("etc", b"", 0o040755, 0, 0),
         ("etc/firefox", b"", 0o040755, 0, 0),
         ("etc/firefox/policies", b"", 0o040755, 0, 0),
@@ -725,6 +744,7 @@ sudo chmod 666 /dev/ttyS0 2>/dev/null || true
         ("home/tc/Desktop/AppStore.desktop", desk_store.encode("utf-8"), 0o100755, 1001, 50),
         ("home/tc/Desktop/Files.desktop", desk_files.encode("utf-8"), 0o100755, 1001, 50),
         ("home/tc/Desktop/Calculator.desktop", desk_calc.encode("utf-8"), 0o100755, 1001, 50),
+        ("home/tc/Desktop/InstallKrabOS.desktop", desk_install.encode("utf-8"), 0o100755, 1001, 50),
     ]
 
     buf = bytearray()

@@ -127,6 +127,7 @@ DOCK_APPS = [
     ("FM", "Файлы (PCManFM)", "#38BDF8", "pcmanfm"),
     ("VS", "VS Code / Установить", "#60A5FA", "sh -c 'if [ -x /usr/local/bin/code ]; then exec /usr/local/bin/code; else exec /opt/krabos-store.sh; fi'"),
     ("CA", "Калькулятор", "#818CF8", "galculator"),
+    ("IN", "Установить KrabOS на USB/диск", "#2DD4BF", "/opt/krabos-install.sh"),
     ("TM", "Терминал", "#34D399", "aterm -bg '#0B1120' -fg '#E2E8F0' -cr '#22D3EE'"),
 ]
 
@@ -136,6 +137,7 @@ DRAWER_APPS = [
     ("Файлы", "PCManFM", "pcmanfm"),
     ("VS Code", "Редактор кода", "sh -c 'if [ -x /usr/local/bin/code ]; then exec /usr/local/bin/code; else exec /opt/krabos-store.sh; fi'"),
     ("Калькулятор", "Galculator", "galculator"),
+    ("Установка ОС", "На USB / диск", "/opt/krabos-install.sh"),
     ("Терминал", "ATerm", "aterm -bg '#0B1120' -fg '#E2E8F0' -cr '#22D3EE'"),
     ("VLC Player", "Медиаплеер", "sh -c 'which vlc >/dev/null 2>&1 && exec vlc || exec /opt/krabos-store.sh'"),
     ("GIMP", "Редактор фото", "sh -c 'which gimp >/dev/null 2>&1 && exec gimp || exec /opt/krabos-store.sh'"),
