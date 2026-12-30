@@ -48,19 +48,23 @@ window, .background {
     font-size: 10px;
 }
 .cat-btn {
-    background: transparent;
+    background-color: transparent;
+    background-image: none;
     color: #CBD5E1;
     border: 1px solid transparent;
     border-radius: 10px;
     padding: 9px 12px;
     font-size: 12px;
+    box-shadow: none;
 }
 .cat-btn:hover {
     background-color: #131E35;
+    background-image: none;
     color: #FFFFFF;
 }
 .cat-btn-active {
     background-color: #0E2942;
+    background-image: none;
     border: 1px solid #22D3EE;
     color: #22D3EE;
     font-weight: bold;
@@ -141,27 +145,33 @@ button.cancel-btn:hover {
 }
 button.install-btn {
     background-color: #0284C7;
+    background-image: none;
     color: #FFFFFF;
     border: 1px solid #38BDF8;
     border-radius: 9px;
     padding: 6px 14px;
     font-size: 11px;
     font-weight: bold;
+    box-shadow: none;
 }
 button.install-btn:hover {
     background-color: #0EA5E9;
+    background-image: none;
 }
 button.open-btn {
     background-color: #0F2F2E;
+    background-image: none;
     color: #2DD4BF;
     border: 1px solid #14B8A6;
     border-radius: 9px;
     padding: 6px 14px;
     font-size: 11px;
     font-weight: bold;
+    box-shadow: none;
 }
 button.open-btn:hover {
     background-color: #115E59;
+    background-image: none;
     color: #FFFFFF;
 }
 .dl-panel {

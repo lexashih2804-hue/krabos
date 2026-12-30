@@ -23,7 +23,7 @@ CACHE_DIR = BASE_DIR / "cache"
 TCZ_CACHE = CACHE_DIR / "tcz"
 ISO_SRC = BASE_DIR / "iso_src"
 DIST_DIR = BASE_DIR / "dist"
-OUT_ISO = DIST_DIR / "KrabOS-Aurora-v10.iso"
+OUT_ISO = DIST_DIR / "KrabOS-Aurora-v11.iso"
 
 XORRISO = Path(r"D:\programmirovannie\Cosmos\Tools\xorriso\xorriso.exe")
 
@@ -327,7 +327,7 @@ osd.label.text.color: #F1F5F9
     <font place="MenuItem"><name>DejaVu Sans</name><size>10</size><weight>normal</weight><slant>normal</slant></font>
   </theme>
   <desktops><number>1</number><firstdesk>1</firstdesk></desktops>
-  <margins><top>30</top><left>58</left><right>0</right><bottom>0</bottom></margins>
+  <margins><top>0</top><left>0</left><right>0</right><bottom>44</bottom></margins>
   <keyboard>
     <keybind key="A-Tab"><action name="NextWindow"/></keybind>
     <keybind key="A-F4"><action name="Close"/></keybind>
@@ -365,21 +365,18 @@ osd.label.text.color: #F1F5F9
       <decor>yes</decor>
       <maximized>yes</maximized>
     </application>
-    <application class="krabpanel" role="krab-topbar">
+    <application role="krab-taskbar">
       <decor>no</decor>
       <layer>above</layer>
       <skip_taskbar>yes</skip_taskbar>
       <skip_pager>yes</skip_pager>
       <focus>no</focus>
-      <position force="yes"><x>0</x><y>0</y></position>
     </application>
-    <application class="krabpanel" role="krab-dock">
+    <application role="krab-startmenu">
       <decor>no</decor>
       <layer>above</layer>
       <skip_taskbar>yes</skip_taskbar>
       <skip_pager>yes</skip_pager>
-      <focus>no</focus>
-      <position force="yes"><x>0</x><y>30</y></position>
     </application>
   </applications>
 </openbox_config>
@@ -433,12 +430,14 @@ row:selected, treeview:selected, *:selected {
 }
 button {
     background-color: #1E293B;
+    background-image: none;
     color: #F1F5F9;
     border-radius: 6px;
     border: 1px solid #334155;
 }
 button:hover {
     background-color: #0284C7;
+    background-image: none;
     border-color: #22D3EE;
 }
 """
@@ -766,7 +765,7 @@ fi
 
 sleep 10
 echo "=== KrabOS Aurora runtime check (t+10s) ===" >> "$LOG"
-python3.9 -m py_compile /opt/krabpanel.py /opt/krabstore.py /opt/krabinstall.py >> "$LOG" 2>&1 && echo "[py_compile] ALL OK" >> "$LOG" || echo "[py_compile] FAILED" >> "$LOG"
+PYTHONPYCACHEPREFIX=/tmp/pycache python3.9 -m py_compile /opt/krabpanel.py /opt/krabstore.py /opt/krabinstall.py >> "$LOG" 2>&1 && echo "[py_compile] ALL OK" >> "$LOG" || echo "[py_compile] FAILED" >> "$LOG"
 ps | grep -E "Xorg|openbox|pcmanfm|firefox|krabstore|krabpanel|python" | grep -v grep >> "$LOG" 2>&1 || true
 free -m >> "$LOG" 2>&1 || true
 echo "--- krabpanel.log ---" >> "$LOG"
