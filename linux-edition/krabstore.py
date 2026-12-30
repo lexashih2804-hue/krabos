@@ -8,8 +8,10 @@ TinyCore 15.x x86_64 packages.
 
 from __future__ import annotations
 
+import fcntl
 import gzip
 import os
+import shutil
 import subprocess
 import threading
 import time
@@ -96,6 +98,33 @@ entry.search:focus {
     color: #070C18;
     padding: 10px;
 }
+.badge-cyan { background-color: #22D3EE; }
+.badge-sky { background-color: #38BDF8; }
+.badge-blue { background-color: #60A5FA; }
+.badge-orange { background-color: #FB923C; }
+.badge-amber { background-color: #F97316; }
+.badge-yellow { background-color: #FACC15; }
+.badge-red { background-color: #F87171; }
+.badge-green { background-color: #4ADE80; }
+.badge-violet { background-color: #A78BFA; }
+.badge-light { background-color: #E2E8F0; }
+.badge-teal { background-color: #2DD4BF; }
+.badge-rose { background-color: #FB7185; }
+.badge-indigo { background-color: #818CF8; }
+.badge-emerald { background-color: #34D399; }
+button.cancel-btn {
+    background-color: #3B1219;
+    color: #FCA5A5;
+    border: 1px solid #EF4444;
+    border-radius: 8px;
+    padding: 3px 10px;
+    font-size: 10px;
+    font-weight: bold;
+}
+button.cancel-btn:hover {
+    background-color: #7F1D1D;
+    color: #FFFFFF;
+}
 .app-name {
     color: #F8FAFC;
     font-size: 14px;
@@ -174,39 +203,39 @@ progressbar progress {
 FEATURED = [
     ("vscode", "VS Code", "Разработка", "Редактор кода от Microsoft (офиц. Linux x64)", "tar_gz",
      "https://code.visualstudio.com/sha/download?build=stable&os=linux-x64",
-     "/usr/local/bin/code", "VS", "#38BDF8"),
+     "/usr/local/bin/code", "VS", "badge-sky"),
     ("firefox", "Firefox ESR", "Браузеры", "Быстрый браузер с тёмной темой Aurora", "tcz",
-     "firefox-ESR.tcz", "firefox", "FF", "#FB923C"),
+     "firefox-ESR.tcz", "firefox", "FF", "badge-orange"),
     ("chromium", "Chromium", "Браузеры", "Браузер с открытым кодом на базе Chrome", "tcz",
-     "chromium-browser.tcz", "chromium", "CR", "#60A5FA"),
+     "chromium-browser.tcz", "chromium", "CR", "badge-blue"),
     ("brave", "Brave Browser", "Браузеры", "Приватный браузер с блокировкой рекламы", "tcz",
-     "brave-browser.tcz", "brave-browser", "BR", "#F97316"),
+     "brave-browser.tcz", "brave-browser", "BR", "badge-amber"),
     ("geany", "Geany IDE", "Разработка", "Лёгкая и быстрая среда разработки (C/Python/Web)", "tcz",
-     "geany.tcz", "geany", "GE", "#FACC15"),
+     "geany.tcz", "geany", "GE", "badge-yellow"),
     ("git", "Git", "Разработка", "Система контроля версий для проектов", "tcz",
-     "git.tcz", "aterm -bg '#0B1120' -fg '#E2E8F0' -e sh -c 'git --version; exec sh'", "GT", "#F87171"),
+     "git.tcz", "aterm -bg '#0B1120' -fg '#E2E8F0' -e sh -c 'git --version; exec sh'", "GT", "badge-red"),
     ("node", "Node.js", "Разработка", "Среда выполнения JavaScript и npm", "tcz",
-     "node.tcz", "aterm -bg '#0B1120' -fg '#E2E8F0' -e sh -c 'node -v; exec sh'", "JS", "#4ADE80"),
+     "node.tcz", "aterm -bg '#0B1120' -fg '#E2E8F0' -e sh -c 'node -v; exec sh'", "JS", "badge-green"),
     ("vlc", "VLC Player", "Медиа", "Видео- и аудиоплеер для всех форматов", "tcz",
-     "vlc.tcz", "vlc", "VL", "#FB923C"),
+     "vlc.tcz", "vlc", "VL", "badge-orange"),
     ("gimp", "GIMP", "Медиа", "Мощный графический редактор изображений", "tcz",
-     "gimp.tcz", "gimp", "GM", "#A78BFA"),
+     "gimp.tcz", "gimp", "GM", "badge-violet"),
     ("inkscape", "Inkscape", "Медиа", "Векторный графический редактор SVG", "tcz",
-     "inkscape.tcz", "inkscape", "IK", "#E2E8F0"),
+     "inkscape.tcz", "inkscape", "IK", "badge-light"),
     ("audacity", "Audacity", "Медиа", "Запись и монтаж звука", "tcz",
-     "audacity.tcz", "audacity", "AU", "#38BDF8"),
+     "audacity.tcz", "audacity", "AU", "badge-sky"),
     ("libreoffice", "LibreOffice", "Офис", "Документы, таблицы и презентации", "tcz",
-     "libreoffice.tcz", "libreoffice", "LO", "#2DD4BF"),
+     "libreoffice.tcz", "libreoffice", "LO", "badge-teal"),
     ("filezilla", "FileZilla", "Офис", "FTP / SFTP клиент для серверов", "tcz",
-     "filezilla.tcz", "filezilla", "FZ", "#F87171"),
+     "filezilla.tcz", "filezilla", "FZ", "badge-red"),
     ("transmission", "Transmission", "Офис", "Лёгкий торрент-клиент", "tcz",
-     "transmission.tcz", "transmission-gtk", "TR", "#FB7185"),
+     "transmission.tcz", "transmission-gtk", "TR", "badge-rose"),
     ("pcmanfm", "PCManFM", "Утилиты", "Быстрый файловый менеджер", "tcz",
-     "pcmanfm.tcz", "pcmanfm", "FM", "#22D3EE"),
+     "pcmanfm.tcz", "pcmanfm", "FM", "badge-cyan"),
     ("galculator", "Calculator", "Утилиты", "Инженерный калькулятор", "tcz",
-     "galculator.tcz", "galculator", "CA", "#818CF8"),
+     "galculator.tcz", "galculator", "CA", "badge-indigo"),
     ("htop", "htop", "Утилиты", "Монитор процессов, CPU и памяти", "tcz",
-     "htop.tcz", "aterm -bg '#0B1120' -fg '#E2E8F0' -e htop", "HT", "#34D399"),
+     "htop.tcz", "aterm -bg '#0B1120' -fg '#E2E8F0' -e htop", "HT", "badge-emerald"),
 ]
 
 CATEGORIES = ["Все", "Разработка", "Браузеры", "Медиа", "Офис", "Утилиты", "Все 3300+"]
@@ -260,16 +289,17 @@ def create_desktop_shortcut(name: str, cmd: str, icon: str = "application-x-exec
 
 def probe_content_length(url: str) -> int:
     try:
-        r = subprocess.run(["wget", "--spider", "-S", url], capture_output=True, text=True, timeout=8)
+        r = subprocess.run(["wget", "--spider", "-S", url], capture_output=True, text=True, timeout=12)
+        last_val = 0
         for line in (r.stderr or "").splitlines():
             low = line.lower().strip()
             if low.startswith("content-length:"):
                 val = int(low.split(":", 1)[1].strip())
-                if val > 0:
-                    return val
+                if val > 100_000:
+                    last_val = val
+        return last_val
     except Exception:
-        pass
-    return 0
+        return 0
 
 
 class SpeedGraph(Gtk.DrawingArea):
@@ -348,6 +378,10 @@ class KrabStore(Gtk.Window):
 
         self.active_cat = "Все"
         self.busy = False
+        self.refresh_busy = False
+        self.active_proc = None
+        self.cancel_req = False
+        self._search_timer = 0
         self.repo_pkgs: list[str] = []
         self.cat_buttons: dict[str, Gtk.Button] = {}
         self.peak_bps = 0.0
@@ -378,9 +412,11 @@ class KrabStore(Gtk.Window):
         sb.pack_start(t2, False, False, 10)
 
         for cat in CATEGORIES:
-            btn = Gtk.Button(label=cat)
+            btn = Gtk.Button()
+            lbl = Gtk.Label(label=cat)
+            lbl.set_xalign(0.0)
+            btn.add(lbl)
             btn.get_style_context().add_class("cat-btn")
-            btn.set_alignment(0.0, 0.5)
             btn.connect("clicked", self.on_category, cat)
             self.cat_buttons[cat] = btn
             sb.pack_start(btn, False, False, 0)
@@ -397,7 +433,7 @@ class KrabStore(Gtk.Window):
         self.search = Gtk.Entry()
         self.search.set_placeholder_text("Поиск: VS Code, VLC, GIMP, Git, Python, 3300+ пакетов...")
         self.search.get_style_context().add_class("search")
-        self.search.connect("changed", lambda _e: self.render_grid())
+        self.search.connect("changed", self.on_search_changed)
         hdr.pack_start(self.search, True, True, 0)
 
         self.refresh_btn = Gtk.Button(label="Обновить")
@@ -433,8 +469,13 @@ class KrabStore(Gtk.Window):
         self.dl_title.get_style_context().add_class("dl-title")
         self.dl_stage = Gtk.Label(label="ОЖИДАНИЕ")
         self.dl_stage.get_style_context().add_class("dl-stage")
+        self.cancel_btn = Gtk.Button(label="Отмена")
+        self.cancel_btn.get_style_context().add_class("cancel-btn")
+        self.cancel_btn.set_sensitive(False)
+        self.cancel_btn.connect("clicked", self.on_cancel)
         top_dl.pack_start(self.dl_title, True, True, 0)
-        top_dl.pack_end(self.dl_stage, False, False, 0)
+        top_dl.pack_end(self.cancel_btn, False, False, 0)
+        top_dl.pack_end(self.dl_stage, False, False, 6)
         right_dl.pack_start(top_dl, False, False, 0)
 
         self.pbar = Gtk.ProgressBar()
@@ -497,17 +538,46 @@ class KrabStore(Gtk.Window):
         self.highlight_cat()
         self.render_grid()
 
+    def on_search_changed(self, _e):
+        if self._search_timer:
+            GLib.source_remove(self._search_timer)
+        self._search_timer = GLib.timeout_add(150, self._debounced_render)
+
+    def _debounced_render(self):
+        self._search_timer = 0
+        self.render_grid()
+        return False
+
+    def on_cancel(self, _b):
+        if not self.busy:
+            return
+        self.cancel_req = True
+        proc = self.active_proc
+        if proc is not None and proc.poll() is None:
+            try:
+                proc.terminate()
+            except Exception:
+                pass
+        self.update_dl_stats(stage="ОТМЕНЯЕТСЯ...", speed=0.0)
+
     def on_refresh(self, _btn):
+        if self.refresh_busy:
+            return
+        self.refresh_busy = True
+
         def worker():
-            GLib.idle_add(self.update_dl_stats, "Индекс репозитория", "ОБНОВЛЕНИЕ", 0.0, 0, 0, 0.3, None)
-            subprocess.run(
-                ["wget", "-q", "-T", "10", "-O", str(INFO_LST_GZ),
-                 "http://repo.tinycorelinux.net/15.x/x86_64/tcz/info.lst.gz"],
-                check=False,
-            )
-            self.load_repo_index()
-            GLib.idle_add(self.render_grid)
-            GLib.idle_add(self.update_dl_stats, f"Индекс: {len(self.repo_pkgs)} пакетов", "ГОТОВО", 0.0, 0, 0, 1.0, None)
+            try:
+                GLib.idle_add(self.update_dl_stats, "Индекс репозитория", "ОБНОВЛЕНИЕ", 0.0, 0, 0, 0.3, None)
+                subprocess.run(
+                    ["wget", "-q", "-T", "10", "-O", str(INFO_LST_GZ),
+                     "http://repo.tinycorelinux.net/15.x/x86_64/tcz/info.lst.gz"],
+                    check=False,
+                )
+                self.load_repo_index()
+                GLib.idle_add(self.render_grid)
+                GLib.idle_add(self.update_dl_stats, f"Индекс: {len(self.repo_pkgs)} пакетов", "ГОТОВО", 0.0, 0, 0, 1.0, None)
+            finally:
+                self.refresh_busy = False
 
         threading.Thread(target=worker, daemon=True).start()
 
@@ -521,7 +591,7 @@ class KrabStore(Gtk.Window):
 
     def render_grid(self):
         for child in self.grid_wrap.get_children():
-            self.grid_wrap.remove(child)
+            child.destroy()
 
         q = self.search.get_text().strip().lower()
         flow = Gtk.FlowBox()
@@ -544,20 +614,20 @@ class KrabStore(Gtk.Window):
                     name = pkg[:-4]
                     flow.add(self.make_card(
                         name, name, "Репозиторий", "Пакет TinyCore 15.x x86_64",
-                        "tcz", pkg, "", name[:2].upper(), "#38BDF8"
+                        "tcz", pkg, "", name[:2].upper(), "badge-sky"
                     ))
         else:
             for item in FEATURED:
-                app_id, name, cat, desc, kind, src, lcmd, btxt, bbg = item
+                app_id, name, cat, desc, kind, src, lcmd, btxt, bcls = item
                 if self.active_cat != "Все" and cat != self.active_cat:
                     continue
                 if q and q not in name.lower() and q not in desc.lower() and q not in cat.lower():
                     continue
-                flow.add(self.make_card(app_id, name, cat, desc, kind, src, lcmd, btxt, bbg))
+                flow.add(self.make_card(app_id, name, cat, desc, kind, src, lcmd, btxt, bcls))
 
         self.grid_wrap.show_all()
 
-    def make_card(self, app_id, name, cat, desc, kind, src, lcmd, btxt, bbg):
+    def make_card(self, app_id, name, cat, desc, kind, src, lcmd, btxt, bcls):
         card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
         card.set_size_request(210, 128)
         card.get_style_context().add_class("card")
@@ -565,10 +635,9 @@ class KrabStore(Gtk.Window):
         top = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
         badge = Gtk.Label(label=btxt)
         badge.set_size_request(42, 42)
-        badge.get_style_context().add_class("badge")
-        bprov = Gtk.CssProvider()
-        bprov.load_from_data(f"label {{ background-color: {bbg}; }}".encode())
-        badge.get_style_context().add_provider(bprov, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
+        bctx = badge.get_style_context()
+        bctx.add_class("badge")
+        bctx.add_class(bcls)
         top.pack_start(badge, False, False, 0)
 
         meta = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
@@ -607,38 +676,63 @@ class KrabStore(Gtk.Window):
 
     def on_open(self, _btn, name: str, lcmd: str):
         self.update_dl_stats(title=f"Запущено: {name}", stage="ЗАПУСК")
-        subprocess.Popen(["sh", "-c", f"{lcmd} >/dev/null 2>&1 &"])
+        subprocess.Popen(
+            lcmd,
+            shell=True,
+            start_new_session=True,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            close_fds=True,
+        )
 
     def on_install(self, _btn, app_id, name, kind, src, lcmd):
         if self.busy:
             self.update_dl_stats(stage="ОЖИДАНИЕ ОЧЕРЕДИ")
             return
         self.busy = True
+        self.cancel_req = False
         self.peak_bps = 0.0
         self.graph.reset()
+        self.cancel_btn.set_sensitive(True)
 
         def worker():
             try:
                 if app_id == "vscode":
+                    APPS_DIR.mkdir(parents=True, exist_ok=True)
+                    free_mb = shutil.disk_usage(APPS_DIR).free // (1024 * 1024)
+                    if free_mb < 600:
+                        GLib.idle_add(self.update_dl_stats, f"Мало места: {free_mb} MB (нужно 600 MB)", "НЕХВАТКА RAM/ДИСКА", 0.0, 0, 0, 0.0, None)
+                        return
                     GLib.idle_add(self.update_dl_stats, name, "ПОДКЛЮЧЕНИЕ...", 0.0, 0, 0, 0.02, None)
                     total = probe_content_length(src)
-                    APPS_DIR.mkdir(parents=True, exist_ok=True)
                     tgz = Path("/tmp/vscode-linux-x64.tar.gz")
                     tgz.unlink(missing_ok=True)
                     proc = subprocess.Popen(["wget", "-q", "-O", str(tgz), src])
+                    self.active_proc = proc
                     prev_sz = 0
                     prev_t = time.time()
+                    spd = 0.0
                     while proc.poll() is None:
-                        time.sleep(0.35)
+                        time.sleep(0.5)
                         now = time.time()
                         sz = tgz.stat().st_size if tgz.exists() else 0
                         dt = max(0.1, now - prev_t)
-                        spd = max(0.0, (sz - prev_sz) / dt)
-                        frac = (sz / total) if total > 0 else min(0.85, sz / (110 * 1024 * 1024))
-                        eta = ((total - sz) / spd) if (total > 0 and spd > 1000) else None
+                        raw_spd = max(0.0, (sz - prev_sz) / dt)
+                        spd = raw_spd if prev_sz == 0 else (spd * 0.4 + raw_spd * 0.6)
+                        if total > 0:
+                            frac = min(0.99, sz / total)
+                            eta = ((total - sz) / spd) if spd > 1000 else None
+                        else:
+                            frac = min(0.85, sz / (110 * 1024 * 1024))
+                            eta = None
                         GLib.idle_add(self.update_dl_stats, name, "СКАЧИВАНИЕ", spd, sz, total, frac, eta)
                         prev_sz, prev_t = sz, now
 
+                    if self.cancel_req:
+                        tgz.unlink(missing_ok=True)
+                        GLib.idle_add(self.update_dl_stats, name, "ОТМЕНЕНО", 0.0, 0, total, 0.0, None)
+                        return
                     if proc.returncode != 0 or not tgz.exists() or tgz.stat().st_size < 1_000_000:
                         GLib.idle_add(self.update_dl_stats, name, "ОШИБКА СЕТИ", 0.0, 0, total, 0.0, None)
                         return
@@ -654,30 +748,43 @@ class KrabStore(Gtk.Window):
                     create_desktop_shortcut("VS Code", "/usr/local/bin/code", "text-editor")
                     GLib.idle_add(self.update_dl_stats, name, "УСТАНОВЛЕНО", 0.0, sz, sz, 1.0, 0)
                 else:
-                    # Measure live /tmp/tce/optional growth during tce-load -wi
-                    opt_dir = Path("/tmp/tce/optional")
+                    # Measure live tcedir/optional growth without PIPE deadlock
+                    tcedir = Path("/etc/sysconfig/tcedir")
+                    opt_dir = (tcedir.resolve() / "optional") if tcedir.exists() else Path("/tmp/tce/optional")
                     opt_dir.mkdir(parents=True, exist_ok=True)
 
                     def opt_size() -> int:
-                        return sum(p.stat().st_size for p in opt_dir.glob("*") if p.is_file())
+                        total_b = 0
+                        try:
+                            with os.scandir(opt_dir) as it:
+                                for entry in it:
+                                    if entry.name.endswith(".tcz") and entry.is_file():
+                                        total_b += entry.stat().st_size
+                        except OSError:
+                            pass
+                        return total_b
 
                     base_sz = opt_size()
                     prev_sz = base_sz
                     prev_t = time.time()
                     GLib.idle_add(self.update_dl_stats, name, "СКАЧИВАНИЕ TCZ", 0.0, 0, 0, 0.1, None)
-                    proc = subprocess.Popen(["tce-load", "-wi", src], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-                    while proc.poll() is None:
-                        time.sleep(0.35)
-                        now = time.time()
-                        cur = opt_size()
-                        dt = max(0.1, now - prev_t)
-                        spd = max(0.0, (cur - prev_sz) / dt)
-                        dl_bytes = max(0, cur - base_sz)
-                        frac = min(0.9, 0.1 + dl_bytes / (25 * 1024 * 1024))
-                        GLib.idle_add(self.update_dl_stats, name, "СКАЧИВАНИЕ / УСТАНОВКА", spd, dl_bytes, 0, frac, None)
-                        prev_sz, prev_t = cur, now
+                    with open("/tmp/krabstore_tce.log", "w", encoding="utf-8") as logf:
+                        proc = subprocess.Popen(["tce-load", "-wi", src], stdout=logf, stderr=logf)
+                        self.active_proc = proc
+                        while proc.poll() is None:
+                            time.sleep(0.6)
+                            now = time.time()
+                            cur = opt_size()
+                            dt = max(0.1, now - prev_t)
+                            spd = max(0.0, (cur - prev_sz) / dt)
+                            dl_bytes = max(0, cur - base_sz)
+                            frac = min(0.9, 0.1 + dl_bytes / (25 * 1024 * 1024))
+                            GLib.idle_add(self.update_dl_stats, name, "СКАЧИВАНИЕ / УСТАНОВКА", spd, dl_bytes, 0, frac, None)
+                            prev_sz, prev_t = cur, now
                     dl_bytes = max(0, opt_size() - base_sz)
-                    if proc.returncode == 0 or is_installed(kind, src, app_id):
+                    if self.cancel_req:
+                        GLib.idle_add(self.update_dl_stats, name, "ОТМЕНЕНО", 0.0, dl_bytes, 0, 0.0, None)
+                    elif proc.returncode == 0 or is_installed(kind, src, app_id):
                         if lcmd and "aterm" not in lcmd:
                             create_desktop_shortcut(name, lcmd)
                         GLib.idle_add(self.update_dl_stats, name, "УСТАНОВЛЕНО", 0.0, dl_bytes, dl_bytes, 1.0, 0)
@@ -686,13 +793,20 @@ class KrabStore(Gtk.Window):
             except Exception as e:
                 GLib.idle_add(self.update_dl_stats, f"Ошибка: {e}", "ОШИБКА", 0.0, 0, 0, 0.0, None)
             finally:
+                self.active_proc = None
                 self.busy = False
+                GLib.idle_add(self.cancel_btn.set_sensitive, False)
                 GLib.idle_add(self.render_grid)
 
         threading.Thread(target=worker, daemon=True).start()
 
 
 def main():
+    lock_fd = open("/tmp/krabstore.lock", "w")
+    try:
+        fcntl.flock(lock_fd.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        return
     win = KrabStore()
     win.show_all()
     Gtk.main()

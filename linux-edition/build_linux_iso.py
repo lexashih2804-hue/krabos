@@ -23,7 +23,7 @@ CACHE_DIR = BASE_DIR / "cache"
 TCZ_CACHE = CACHE_DIR / "tcz"
 ISO_SRC = BASE_DIR / "iso_src"
 DIST_DIR = BASE_DIR / "dist"
-OUT_ISO = DIST_DIR / "KrabOS-Aurora-v8.iso"
+OUT_ISO = DIST_DIR / "KrabOS-Aurora-v10.iso"
 
 XORRISO = Path(r"D:\programmirovannie\Cosmos\Tools\xorriso\xorriso.exe")
 
@@ -320,7 +320,7 @@ osd.label.text.color: #F1F5F9
     <name>KrabOS-Aurora</name>
     <titleLayout>LIMC</titleLayout>
     <keepBorder>yes</keepBorder>
-    <animateIconify>yes</animateIconify>
+    <animateIconify>no</animateIconify>
     <font place="ActiveWindow"><name>DejaVu Sans</name><size>10</size><weight>bold</weight><slant>normal</slant></font>
     <font place="InactiveWindow"><name>DejaVu Sans</name><size>10</size><weight>normal</weight><slant>normal</slant></font>
     <font place="MenuHeader"><name>DejaVu Sans</name><size>10</size><weight>bold</weight><slant>normal</slant></font>
@@ -364,6 +364,22 @@ osd.label.text.color: #F1F5F9
     <application class="*Firefox*">
       <decor>yes</decor>
       <maximized>yes</maximized>
+    </application>
+    <application class="krabpanel" role="krab-topbar">
+      <decor>no</decor>
+      <layer>above</layer>
+      <skip_taskbar>yes</skip_taskbar>
+      <skip_pager>yes</skip_pager>
+      <focus>no</focus>
+      <position force="yes"><x>0</x><y>0</y></position>
+    </application>
+    <application class="krabpanel" role="krab-dock">
+      <decor>no</decor>
+      <layer>above</layer>
+      <skip_taskbar>yes</skip_taskbar>
+      <skip_pager>yes</skip_pager>
+      <focus>no</focus>
+      <position force="yes"><x>0</x><y>30</y></position>
     </application>
   </applications>
 </openbox_config>
@@ -480,7 +496,13 @@ Terminal=false
       "browser.theme.toolbar-theme": 0,
       "extensions.activeThemeID": "firefox-compact-dark@mozilla.org",
       "browser.aboutwelcome.enabled": false,
-      "datareporting.policy.dataSubmissionPolicyBypassNotification": true
+      "datareporting.policy.dataSubmissionPolicyBypassNotification": true,
+      "dom.ipc.processCount": 2,
+      "browser.tabs.unloadOnLowMemory": true,
+      "browser.sessionhistory.max_total_viewers": 1,
+      "browser.cache.disk.enable": false,
+      "browser.cache.memory.capacity": 65536,
+      "layers.acceleration.force-enabled": false
     }
   }
 }
@@ -528,10 +550,16 @@ exec python3.9 /opt/krabpanel.py > /tmp/krabpanel.log 2>&1
 """.replace("\r\n", "\n")
 
     store_sh = r"""#!/bin/sh
-# KrabStore launcher (dark GTK3 App Store)
-sudo mkdir -p /tmp/tce/optional /tmp/tce/ondemand /opt/krabapps 2>/dev/null || true
-sudo chown -R tc:staff /tmp/tce /opt/krabapps 2>/dev/null || true
-sudo ln -sfn /tmp/tce /etc/sysconfig/tcedir 2>/dev/null || true
+# KrabStore launcher (dark GTK3 App Store) — preserves mounted USB/disk persistence!
+if [ ! -L /etc/sysconfig/tcedir ] || [ ! -d "$(readlink -f /etc/sysconfig/tcedir 2>/dev/null)" ]; then
+    sudo mkdir -p /tmp/tce/optional /tmp/tce/ondemand 2>/dev/null || true
+    sudo chown -R tc:staff /tmp/tce 2>/dev/null || true
+    sudo ln -sfn /tmp/tce /etc/sysconfig/tcedir 2>/dev/null || true
+fi
+if [ ! -e /opt/krabapps ]; then
+    sudo mkdir -p /opt/krabapps 2>/dev/null || true
+    sudo chown -R tc:staff /opt/krabapps 2>/dev/null || true
+fi
 [ -s /opt/tcemirror ] || echo "http://repo.tinycorelinux.net/" | sudo tee /opt/tcemirror >/dev/null 2>&1
 export HOME=/home/tc
 export GTK_THEME=Adwaita:dark
@@ -622,6 +650,9 @@ free -m >> "$LOG" 2>&1
 
 hostname krabos 2>/dev/null || true
 ifconfig lo 127.0.0.1 up 2>/dev/null || true
+
+# Low-RAM tuning for 2 GB DDR3 + Celeron G1610 (zram swap stays responsive)
+sysctl -w vm.swappiness=20 vm.vfs_cache_pressure=50 vm.dirty_ratio=10 vm.dirty_background_ratio=5 >> "$LOG" 2>&1 || true
 
 for m in vmwgfx snd_ens1371 snd_hda_intel snd_ac97_codec e1000 vmxnet3; do
     modprobe "$m" 2>/dev/null && echo "[modprobe] loaded $m" >> "$LOG" || true
@@ -733,9 +764,11 @@ if command -v python3.9 >/dev/null 2>&1 && [ -f /opt/krabstore.py ]; then
     echo "[launch] STORE_PID=$!" >> "$LOG"
 fi
 
-sleep 8
-echo "=== KrabOS Aurora runtime check (t+8s) ===" >> "$LOG"
+sleep 10
+echo "=== KrabOS Aurora runtime check (t+10s) ===" >> "$LOG"
+python3.9 -m py_compile /opt/krabpanel.py /opt/krabstore.py /opt/krabinstall.py >> "$LOG" 2>&1 && echo "[py_compile] ALL OK" >> "$LOG" || echo "[py_compile] FAILED" >> "$LOG"
 ps | grep -E "Xorg|openbox|pcmanfm|firefox|krabstore|krabpanel|python" | grep -v grep >> "$LOG" 2>&1 || true
+free -m >> "$LOG" 2>&1 || true
 echo "--- krabpanel.log ---" >> "$LOG"
 head -n 20 /tmp/krabpanel.log 2>/dev/null >> "$LOG" || true
 echo "--- krabstore.log ---" >> "$LOG"

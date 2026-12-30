@@ -5,6 +5,8 @@ Creates a bootable UEFI + persistent FAT32 KrabOS Aurora USB flash drive or disk
 (`LABEL=KRABOS_USB`, `tce=LABEL=KRABOS_USB waitusb=5`).
 """
 
+from __future__ import annotations
+
 import os
 import subprocess
 import threading
@@ -116,15 +118,37 @@ menuentry "KrabOS Recovery Console (Text Only)" {
 """
 
 
+def mounted_root_devices() -> set[str]:
+    """Return block device base names currently backing /mnt/sr0 or /mnt/krabos_persist."""
+    busy: set[str] = set()
+    try:
+        for line in Path("/proc/mounts").read_text(encoding="utf-8", errors="ignore").splitlines():
+            parts = line.split()
+            if len(parts) < 2:
+                continue
+            dev, mnt = parts[0], parts[1]
+            if mnt in ("/mnt/sr0", "/mnt/krabos_persist") and dev.startswith("/dev/"):
+                base = dev[5:].rstrip("0123456789")
+                if base.endswith("p") and base.startswith("nvme"):
+                    base = base[:-1]
+                busy.add(base)
+    except Exception:
+        pass
+    return busy
+
+
 def list_target_disks() -> list[tuple[str, str, int]]:
     """Return list of (dev_path, display_label, size_mb) for writable sd*/nvme*/vd* disks."""
     disks: list[tuple[str, str, int]] = []
     sys_block = Path("/sys/block")
     if not sys_block.exists():
         return disks
+    busy_devs = mounted_root_devices()
     for p in sorted(sys_block.iterdir()):
         name = p.name
         if not (name.startswith("sd") or name.startswith("nvme") or name.startswith("vd")):
+            continue
+        if name in busy_devs:
             continue
         try:
             sectors = int((p / "size").read_text().strip())
