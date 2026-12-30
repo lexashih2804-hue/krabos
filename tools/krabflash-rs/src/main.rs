@@ -43,8 +43,6 @@ set timeout=4
 set menu_color_normal=light-gray/black
 set menu_color_highlight=black/light-cyan
 
-search --no-floppy --set=root --file /boot/krab64.gz
-
 if loadfont /EFI/BOOT/grub/fonts/unicode.pf2 ; then
     set gfxmode=auto
     set gfxpayload=keep

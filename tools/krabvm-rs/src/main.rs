@@ -226,7 +226,7 @@ fn vms_root() -> PathBuf {
 
 fn default_iso() -> String {
     if let Ok(u) = std::env::var("USERPROFILE") {
-        let p = PathBuf::from(u).join(".gemini\\antigravity\\scratch\\krabos-linux\\dist\\KrabOS-Aurora-Portable-v7.iso");
+        let p = PathBuf::from(u).join(".gemini\\antigravity\\scratch\\krabos-linux\\dist\\KrabOS-Aurora-v8.iso");
         if p.exists() { return p.to_string_lossy().to_string(); }
     }
     String::new()
@@ -437,8 +437,8 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: UINT, wp: WPARAM, lp: LPARAM
             let disk_edit = mk("EDIT", "8", ES_AUTOHSCROLL | WS_TABSTOP, WS_EX_CLIENTEDGE, rx + 88, 216, 80, 24, ID_DISK_EDIT);
             mk("STATIC", "Загрузка:", 0, 0, rx + 188, 218, 70, 18, 0);
             let fw_combo = mk("COMBOBOX", "", CBS_DROPDOWNLIST | WS_TABSTOP, 0, rx + 266, 216, 134, 100, ID_FW_COMBO);
+            SendMessageW(fw_combo, CB_ADDSTRING, 0, wide("BIOS (Auto-Boot)").as_ptr() as LPARAM);
             SendMessageW(fw_combo, CB_ADDSTRING, 0, wide("UEFI").as_ptr() as LPARAM);
-            SendMessageW(fw_combo, CB_ADDSTRING, 0, wide("BIOS").as_ptr() as LPARAM);
             SendMessageW(fw_combo, CB_SETCURSEL, 0, 0);
 
             let chk_3d = mk("BUTTON", "3D-ускорение", BS_AUTOCHECKBOX | WS_TABSTOP, 0, rx, 254, 128, 22, ID_CHK_3D);
@@ -548,7 +548,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: UINT, wp: WPARAM, lp: LPARAM
                         let ram = get_text(s.ram_edit).trim().parse::<u32>().unwrap_or(2048).max(256);
                         let cpus = get_text(s.cpu_edit).trim().parse::<u32>().unwrap_or(2).clamp(1, 16);
                         let disk = get_text(s.disk_edit).trim().parse::<u32>().unwrap_or(0);
-                        let uefi = SendMessageW(s.fw_combo, CB_GETCURSEL, 0, 0) == 0;
+                        let uefi = SendMessageW(s.fw_combo, CB_GETCURSEL, 0, 0) == 1;
                         let en3d = SendMessageW(s.chk_3d, BM_GETCHECK, 0, 0) == 1;
                         let net = SendMessageW(s.chk_net, BM_GETCHECK, 0, 0) == 1;
                         let snd = SendMessageW(s.chk_snd, BM_GETCHECK, 0, 0) == 1;

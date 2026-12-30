@@ -1,16 +1,19 @@
 #!/usr/bin/env python3
 """KrabStore — modern dark-glass GTK3 App Store for KrabOS Aurora Linux Desktop.
 
-Installs featured apps (VS Code, VLC, GIMP, Geany, Chromium, Brave, LibreOffice,
-Inkscape, Audacity, Git, Node.js, FileZilla, Transmission, htop) and searches
-3,300+ TinyCore 15.x x86_64 packages via tce-load.
+Features a Steam-style live download panel (Cairo speed graph, MB/s, peak speed,
+downloaded/total MB, ETA, percentage, stage indicator) for VS Code and 3,300+
+TinyCore 15.x x86_64 packages.
 """
+
+from __future__ import annotations
 
 import gzip
 import os
-import shutil
 import subprocess
 import threading
+import time
+from collections import deque
 from pathlib import Path
 
 import gi
@@ -132,28 +135,42 @@ button.open-btn:hover {
     background-color: #115E59;
     color: #FFFFFF;
 }
-.status-bar {
+.dl-panel {
     background-color: #0B1120;
-    border-top: 1px solid #1E293B;
-    padding: 8px 16px;
+    border-top: 2px solid #22D3EE;
+    padding: 10px 16px;
 }
-.status-label {
-    color: #94A3B8;
-    font-size: 11px;
+.dl-title {
+    color: #F8FAFC;
+    font-size: 12px;
+    font-weight: bold;
+}
+.dl-stage {
+    color: #22D3EE;
+    font-size: 10px;
+    font-weight: bold;
+}
+.dl-metric-lbl {
+    color: #64748B;
+    font-size: 9px;
+}
+.dl-metric-val {
+    color: #F8FAFC;
+    font-size: 12px;
+    font-weight: bold;
 }
 progressbar trough {
     background-color: #1E293B;
     border-radius: 4px;
-    min-height: 6px;
+    min-height: 7px;
 }
 progressbar progress {
     background-color: #22D3EE;
     border-radius: 4px;
-    min-height: 6px;
+    min-height: 7px;
 }
 """
 
-# Featured catalog: (id, name, category, desc, kind, source, launch_cmd, badge_text, badge_bg)
 FEATURED = [
     ("vscode", "VS Code", "Разработка", "Редактор кода от Microsoft (офиц. Linux x64)", "tar_gz",
      "https://code.visualstudio.com/sha/download?build=stable&os=linux-x64",
@@ -195,6 +212,29 @@ FEATURED = [
 CATEGORIES = ["Все", "Разработка", "Браузеры", "Медиа", "Офис", "Утилиты", "Все 3300+"]
 
 
+def fmt_speed(bps: float) -> str:
+    if bps >= 1024 * 1024:
+        return f"{bps / (1024 * 1024):.2f} MB/s"
+    if bps >= 1024:
+        return f"{bps / 1024:.0f} KB/s"
+    return f"{bps:.0f} B/s"
+
+
+def fmt_size(b: float) -> str:
+    if b >= 1024 * 1024:
+        return f"{b / (1024 * 1024):.1f} MB"
+    if b >= 1024:
+        return f"{b / 1024:.0f} KB"
+    return f"{int(b)} B"
+
+
+def fmt_eta(sec: float | None) -> str:
+    if sec is None or sec < 0 or sec > 36000:
+        return "--:--"
+    m, s = divmod(int(sec), 60)
+    return f"{m:02d}:{s:02d}"
+
+
 def is_installed(kind: str, source: str, app_id: str) -> bool:
     if app_id == "vscode":
         return Path("/usr/local/bin/code").exists()
@@ -218,16 +258,99 @@ def create_desktop_shortcut(name: str, cmd: str, icon: str = "application-x-exec
         pass
 
 
+def probe_content_length(url: str) -> int:
+    try:
+        r = subprocess.run(["wget", "--spider", "-S", url], capture_output=True, text=True, timeout=8)
+        for line in (r.stderr or "").splitlines():
+            low = line.lower().strip()
+            if low.startswith("content-length:"):
+                val = int(low.split(":", 1)[1].strip())
+                if val > 0:
+                    return val
+    except Exception:
+        pass
+    return 0
+
+
+class SpeedGraph(Gtk.DrawingArea):
+    """Steam-style real-time download speed area chart."""
+
+    def __init__(self):
+        super().__init__()
+        self.set_size_request(260, 56)
+        self.samples: deque[float] = deque([0.0] * 48, maxlen=48)
+        self.peak = 1024.0
+        self.connect("draw", self.on_draw)
+
+    def push(self, bps: float):
+        self.samples.append(max(0.0, bps))
+        self.peak = max(1024.0, max(self.samples) * 1.15)
+        self.queue_draw()
+
+    def reset(self):
+        self.samples = deque([0.0] * 48, maxlen=48)
+        self.peak = 1024.0
+        self.queue_draw()
+
+    def on_draw(self, _widget, cr):
+        alloc = self.get_allocation()
+        w = float(alloc.width)
+        h = float(alloc.height)
+
+        # Dark chart background
+        cr.set_source_rgb(0.03, 0.05, 0.10)
+        cr.rectangle(0, 0, w, h)
+        cr.fill()
+
+        # Subtle horizontal grid lines
+        cr.set_source_rgba(0.12, 0.16, 0.25, 0.9)
+        cr.set_line_width(1.0)
+        for frac in (0.25, 0.5, 0.75):
+            yy = h * frac
+            cr.move_to(0, yy)
+            cr.line_to(w, yy)
+            cr.stroke()
+
+        vals = list(self.samples)
+        if not vals:
+            return
+        step = w / max(1, len(vals) - 1)
+
+        # Filled cyan area (Steam style)
+        cr.move_to(0, h)
+        for i, v in enumerate(vals):
+            x = i * step
+            y = h - (v / self.peak) * (h - 6.0) - 2.0
+            cr.line_to(x, y)
+        cr.line_to(w, h)
+        cr.close_path()
+        cr.set_source_rgba(0.13, 0.83, 0.93, 0.28)
+        cr.fill()
+
+        # Crisp cyan line on top
+        cr.set_source_rgb(0.13, 0.83, 0.93)
+        cr.set_line_width(2.0)
+        for i, v in enumerate(vals):
+            x = i * step
+            y = h - (v / self.peak) * (h - 6.0) - 2.0
+            if i == 0:
+                cr.move_to(x, y)
+            else:
+                cr.line_to(x, y)
+        cr.stroke()
+
+
 class KrabStore(Gtk.Window):
     def __init__(self):
         super().__init__(title="KrabStore — Магазин приложений KrabOS")
-        self.set_default_size(940, 610)
+        self.set_default_size(980, 650)
         self.set_position(Gtk.WindowPosition.CENTER)
 
         self.active_cat = "Все"
         self.busy = False
         self.repo_pkgs: list[str] = []
         self.cat_buttons: dict[str, Gtk.Button] = {}
+        self.peak_bps = 0.0
 
         provider = Gtk.CssProvider()
         provider.load_from_data(CSS)
@@ -249,7 +372,7 @@ class KrabStore(Gtk.Window):
         t1.get_style_context().add_class("brand-title")
         sb.pack_start(t1, False, False, 0)
 
-        t2 = Gtk.Label(label="KrabOS Aurora • Linux x64")
+        t2 = Gtk.Label(label="KrabOS Aurora • Steam Stats")
         t2.set_xalign(0)
         t2.get_style_context().add_class("brand-sub")
         sb.pack_start(t2, False, False, 10)
@@ -293,32 +416,81 @@ class KrabStore(Gtk.Window):
         self.grid_wrap.set_margin_bottom(16)
         scroll.add(self.grid_wrap)
 
-        # Status bar
-        status = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
-        status.get_style_context().add_class("status-bar")
-        main.pack_start(status, False, False, 0)
+        # Steam-style Download Manager Panel
+        dl = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=16)
+        dl.get_style_context().add_class("dl-panel")
+        main.pack_start(dl, False, False, 0)
 
-        self.status_lbl = Gtk.Label(label="Готово. Нажми «Установить» на любом приложении.")
-        self.status_lbl.set_xalign(0)
-        self.status_lbl.get_style_context().add_class("status-label")
-        status.pack_start(self.status_lbl, True, True, 0)
+        self.graph = SpeedGraph()
+        dl.pack_start(self.graph, False, False, 0)
+
+        right_dl = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        dl.pack_start(right_dl, True, True, 0)
+
+        top_dl = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+        self.dl_title = Gtk.Label(label="Нет активных загрузок")
+        self.dl_title.set_xalign(0)
+        self.dl_title.get_style_context().add_class("dl-title")
+        self.dl_stage = Gtk.Label(label="ОЖИДАНИЕ")
+        self.dl_stage.get_style_context().add_class("dl-stage")
+        top_dl.pack_start(self.dl_title, True, True, 0)
+        top_dl.pack_end(self.dl_stage, False, False, 0)
+        right_dl.pack_start(top_dl, False, False, 0)
 
         self.pbar = Gtk.ProgressBar()
-        self.pbar.set_size_request(160, -1)
         self.pbar.set_fraction(0.0)
-        status.pack_end(self.pbar, False, False, 0)
+        right_dl.pack_start(self.pbar, False, False, 0)
+
+        metrics = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=20)
+        self.m_speed = self._make_metric(metrics, "СКОРОСТЬ", "0 B/s")
+        self.m_peak = self._make_metric(metrics, "ПИК", "0 B/s")
+        self.m_size = self._make_metric(metrics, "ЗАГРУЖЕНО", "0 MB / --")
+        self.m_pct = self._make_metric(metrics, "ПРОГРЕСС", "0%")
+        self.m_eta = self._make_metric(metrics, "ОСТАЛОСЬ", "--:--")
+        right_dl.pack_start(metrics, False, False, 0)
 
         self.load_repo_index()
         self.render_grid()
         self.connect("destroy", Gtk.main_quit)
 
+    def _make_metric(self, parent, title: str, val: str) -> Gtk.Label:
+        b = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=1)
+        tl = Gtk.Label(label=title)
+        tl.set_xalign(0)
+        tl.get_style_context().add_class("dl-metric-lbl")
+        vl = Gtk.Label(label=val)
+        vl.set_xalign(0)
+        vl.get_style_context().add_class("dl-metric-val")
+        b.pack_start(tl, False, False, 0)
+        b.pack_start(vl, False, False, 0)
+        parent.pack_start(b, False, False, 0)
+        return vl
+
+    def update_dl_stats(self, title=None, stage=None, speed=None, downloaded=None, total=None, frac=None, eta=None):
+        if title is not None:
+            self.dl_title.set_text(title)
+        if stage is not None:
+            self.dl_stage.set_text(stage)
+        if speed is not None:
+            if speed > self.peak_bps:
+                self.peak_bps = speed
+            self.m_speed.set_text(fmt_speed(speed))
+            self.m_peak.set_text(fmt_speed(self.peak_bps))
+            self.graph.push(speed)
+        if downloaded is not None:
+            tot_s = fmt_size(total) if total and total > 0 else "--"
+            self.m_size.set_text(f"{fmt_size(downloaded)} / {tot_s}")
+        if frac is not None:
+            f = max(0.0, min(1.0, frac))
+            self.pbar.set_fraction(f)
+            self.m_pct.set_text(f"{f * 100:.1f}%")
+        if eta is not None:
+            self.m_eta.set_text(fmt_eta(eta))
+
     def highlight_cat(self):
         for cat, btn in self.cat_buttons.items():
             ctx = btn.get_style_context()
-            if cat == self.active_cat:
-                ctx.add_class("cat-btn-active")
-            else:
-                ctx.remove_class("cat-btn-active")
+            ctx.add_class("cat-btn-active") if cat == self.active_cat else ctx.remove_class("cat-btn-active")
 
     def on_category(self, _btn, cat: str):
         self.active_cat = cat
@@ -327,7 +499,7 @@ class KrabStore(Gtk.Window):
 
     def on_refresh(self, _btn):
         def worker():
-            GLib.idle_add(self.set_status, "Обновляю индекс репозитория...", 0.3)
+            GLib.idle_add(self.update_dl_stats, "Индекс репозитория", "ОБНОВЛЕНИЕ", 0.0, 0, 0, 0.3, None)
             subprocess.run(
                 ["wget", "-q", "-T", "10", "-O", str(INFO_LST_GZ),
                  "http://repo.tinycorelinux.net/15.x/x86_64/tcz/info.lst.gz"],
@@ -335,7 +507,7 @@ class KrabStore(Gtk.Window):
             )
             self.load_repo_index()
             GLib.idle_add(self.render_grid)
-            GLib.idle_add(self.set_status, f"Индекс обновлён: {len(self.repo_pkgs)} пакетов.", 0.0)
+            GLib.idle_add(self.update_dl_stats, f"Индекс: {len(self.repo_pkgs)} пакетов", "ГОТОВО", 0.0, 0, 0, 1.0, None)
 
         threading.Thread(target=worker, daemon=True).start()
 
@@ -343,14 +515,9 @@ class KrabStore(Gtk.Window):
         if INFO_LST_GZ.exists():
             try:
                 raw = gzip.open(INFO_LST_GZ, "rb").read().decode("utf-8", errors="ignore")
-                pkgs = [l.strip() for l in raw.splitlines() if l.strip().endswith(".tcz")]
-                self.repo_pkgs = sorted(set(pkgs))
+                self.repo_pkgs = sorted(set(l.strip() for l in raw.splitlines() if l.strip().endswith(".tcz")))
             except Exception:
                 self.repo_pkgs = []
-
-    def set_status(self, text: str, frac: float):
-        self.status_lbl.set_text(text)
-        self.pbar.set_fraction(frac)
 
     def render_grid(self):
         for child in self.grid_wrap.get_children():
@@ -423,8 +590,7 @@ class KrabStore(Gtk.Window):
         dl.get_style_context().add_class("app-desc")
         card.pack_start(dl, True, True, 0)
 
-        installed = is_installed(kind, src, app_id)
-        if installed:
+        if is_installed(kind, src, app_id):
             btn = Gtk.Button(label="Открыть" if lcmd else "Установлено")
             btn.get_style_context().add_class("open-btn")
             if lcmd:
@@ -440,37 +606,44 @@ class KrabStore(Gtk.Window):
         return card
 
     def on_open(self, _btn, name: str, lcmd: str):
-        self.set_status(f"Запускаю {name}...", 0.0)
+        self.update_dl_stats(title=f"Запущено: {name}", stage="ЗАПУСК")
         subprocess.Popen(["sh", "-c", f"{lcmd} >/dev/null 2>&1 &"])
 
     def on_install(self, _btn, app_id, name, kind, src, lcmd):
         if self.busy:
-            self.set_status("Подожди завершения текущей установки...", 0.5)
+            self.update_dl_stats(stage="ОЖИДАНИЕ ОЧЕРЕДИ")
             return
         self.busy = True
-
-        def pulse():
-            if not self.busy:
-                return False
-            self.pbar.pulse()
-            return True
-
-        GLib.timeout_add(120, pulse)
+        self.peak_bps = 0.0
+        self.graph.reset()
 
         def worker():
             try:
                 if app_id == "vscode":
-                    GLib.idle_add(self.set_status, "Скачиваю VS Code (официальный Linux x64)...", 0.2)
+                    GLib.idle_add(self.update_dl_stats, name, "ПОДКЛЮЧЕНИЕ...", 0.0, 0, 0, 0.02, None)
+                    total = probe_content_length(src)
                     APPS_DIR.mkdir(parents=True, exist_ok=True)
                     tgz = Path("/tmp/vscode-linux-x64.tar.gz")
-                    r = subprocess.run(
-                        ["wget", "-q", "-O", str(tgz), src],
-                        capture_output=True, text=True
-                    )
-                    if r.returncode != 0 or not tgz.exists() or tgz.stat().st_size < 1_000_000:
-                        GLib.idle_add(self.set_status, "Ошибка загрузки VS Code (проверь интернет).", 0.0)
+                    tgz.unlink(missing_ok=True)
+                    proc = subprocess.Popen(["wget", "-q", "-O", str(tgz), src])
+                    prev_sz = 0
+                    prev_t = time.time()
+                    while proc.poll() is None:
+                        time.sleep(0.35)
+                        now = time.time()
+                        sz = tgz.stat().st_size if tgz.exists() else 0
+                        dt = max(0.1, now - prev_t)
+                        spd = max(0.0, (sz - prev_sz) / dt)
+                        frac = (sz / total) if total > 0 else min(0.85, sz / (110 * 1024 * 1024))
+                        eta = ((total - sz) / spd) if (total > 0 and spd > 1000) else None
+                        GLib.idle_add(self.update_dl_stats, name, "СКАЧИВАНИЕ", spd, sz, total, frac, eta)
+                        prev_sz, prev_t = sz, now
+
+                    if proc.returncode != 0 or not tgz.exists() or tgz.stat().st_size < 1_000_000:
+                        GLib.idle_add(self.update_dl_stats, name, "ОШИБКА СЕТИ", 0.0, 0, total, 0.0, None)
                         return
-                    GLib.idle_add(self.set_status, "Распаковываю VS Code в /opt/krabapps...", 0.65)
+                    sz = tgz.stat().st_size
+                    GLib.idle_add(self.update_dl_stats, name, "РАСПАКОВКА", 0.0, sz, sz, 0.92, None)
                     subprocess.run(["sudo", "mkdir", "-p", "/opt/krabapps"], check=False)
                     subprocess.run(["sudo", "tar", "-xzf", str(tgz), "-C", "/opt/krabapps"], check=True)
                     tgz.unlink(missing_ok=True)
@@ -479,22 +652,39 @@ class KrabStore(Gtk.Window):
                     subprocess.run(["sudo", "cp", "/tmp/krab_code", "/usr/local/bin/code"], check=True)
                     subprocess.run(["sudo", "chmod", "755", "/usr/local/bin/code"], check=True)
                     create_desktop_shortcut("VS Code", "/usr/local/bin/code", "text-editor")
-                    GLib.idle_add(self.set_status, "VS Code установлен! Нажми «Открыть».", 1.0)
+                    GLib.idle_add(self.update_dl_stats, name, "УСТАНОВЛЕНО", 0.0, sz, sz, 1.0, 0)
                 else:
-                    GLib.idle_add(self.set_status, f"Устанавливаю {name} ({src})...", 0.35)
-                    r = subprocess.run(
-                        ["tce-load", "-wi", src],
-                        capture_output=True, text=True
-                    )
-                    if r.returncode == 0 or is_installed(kind, src, app_id):
+                    # Measure live /tmp/tce/optional growth during tce-load -wi
+                    opt_dir = Path("/tmp/tce/optional")
+                    opt_dir.mkdir(parents=True, exist_ok=True)
+
+                    def opt_size() -> int:
+                        return sum(p.stat().st_size for p in opt_dir.glob("*") if p.is_file())
+
+                    base_sz = opt_size()
+                    prev_sz = base_sz
+                    prev_t = time.time()
+                    GLib.idle_add(self.update_dl_stats, name, "СКАЧИВАНИЕ TCZ", 0.0, 0, 0, 0.1, None)
+                    proc = subprocess.Popen(["tce-load", "-wi", src], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+                    while proc.poll() is None:
+                        time.sleep(0.35)
+                        now = time.time()
+                        cur = opt_size()
+                        dt = max(0.1, now - prev_t)
+                        spd = max(0.0, (cur - prev_sz) / dt)
+                        dl_bytes = max(0, cur - base_sz)
+                        frac = min(0.9, 0.1 + dl_bytes / (25 * 1024 * 1024))
+                        GLib.idle_add(self.update_dl_stats, name, "СКАЧИВАНИЕ / УСТАНОВКА", spd, dl_bytes, 0, frac, None)
+                        prev_sz, prev_t = cur, now
+                    dl_bytes = max(0, opt_size() - base_sz)
+                    if proc.returncode == 0 or is_installed(kind, src, app_id):
                         if lcmd and "aterm" not in lcmd:
                             create_desktop_shortcut(name, lcmd)
-                        GLib.idle_add(self.set_status, f"{name} успешно установлен!", 1.0)
+                        GLib.idle_add(self.update_dl_stats, name, "УСТАНОВЛЕНО", 0.0, dl_bytes, dl_bytes, 1.0, 0)
                     else:
-                        msg = (r.stderr or r.stdout or "ошибка tce-load").strip().splitlines()[-1]
-                        GLib.idle_add(self.set_status, f"Ошибка {name}: {msg[:70]}", 0.0)
+                        GLib.idle_add(self.update_dl_stats, name, "ОШИБКА", 0.0, dl_bytes, 0, 0.0, None)
             except Exception as e:
-                GLib.idle_add(self.set_status, f"Ошибка: {e}", 0.0)
+                GLib.idle_add(self.update_dl_stats, f"Ошибка: {e}", "ОШИБКА", 0.0, 0, 0, 0.0, None)
             finally:
                 self.busy = False
                 GLib.idle_add(self.render_grid)

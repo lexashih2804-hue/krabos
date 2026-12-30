@@ -5,4 +5,4 @@ if %errorLevel% neq 0 (
     powershell -NoProfile -Command "Start-Process -FilePath '%~f0' -Verb RunAs"
     exit /b
 )
-start "" "%~dp0target\release\krabflash-pro-v2.exe"
+start "" "%~dp0target\release\krabflash-pro-v3.exe"

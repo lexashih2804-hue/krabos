@@ -23,7 +23,7 @@ CACHE_DIR = BASE_DIR / "cache"
 TCZ_CACHE = CACHE_DIR / "tcz"
 ISO_SRC = BASE_DIR / "iso_src"
 DIST_DIR = BASE_DIR / "dist"
-OUT_ISO = DIST_DIR / "KrabOS-Aurora-Portable-v7.iso"
+OUT_ISO = DIST_DIR / "KrabOS-Aurora-v8.iso"
 
 XORRISO = Path(r"D:\programmirovannie\Cosmos\Tools\xorriso\xorriso.exe")
 
@@ -892,6 +892,8 @@ menuentry "KrabOS Recovery Console (Text Only)" {
 }
 """
     write_writable(ISO_SRC / "EFI" / "BOOT" / "grub" / "grub.cfg", grub_cfg)
+    (ISO_SRC / "boot" / "grub").mkdir(parents=True, exist_ok=True)
+    write_writable(ISO_SRC / "boot" / "grub" / "grub.cfg", grub_cfg)
 
 
 def to_cygpath(p: Path) -> str:
